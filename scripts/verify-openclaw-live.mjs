@@ -85,8 +85,14 @@ async function check(name, operation) {
   save();
 }
 try {
-  assert.equal(report.host, '2026.10.9', 'Acceptance requires the pinned OpenClaw host');
-  assert.equal(process.versions.node, '24.22.1', 'Acceptance requires Node 24.22.1');
+  const pluginApiRange = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).openclaw?.compat?.pluginApi;
+  assert.equal(typeof pluginApiRange, 'string');
+  const satisfies = createRequire(path.join(host, 'package.json'))('semver').satisfies;
+  assert.ok(
+    satisfies(report.host, pluginApiRange, { includePrerelease: true }),
+    `Acceptance host ${report.host} does not satisfy pluginApi ${pluginApiRange}`,
+  );
+  assert.match(process.versions.node, /^24\./, `Acceptance requires Node 24.x, got ${process.versions.node}`);
   fs.mkdirSync(pluginDir);
   for (const entry of ['package.json', 'openclaw.plugin.json', 'dist', 'skills', 'templates']) fs.cpSync(path.join(root, entry), path.join(pluginDir, entry), { recursive: true });
   fs.mkdirSync(path.join(workspace, 'memory'), { recursive: true });
@@ -108,7 +114,7 @@ try {
     tools: { profile: 'coding', alsoAllow: ['stella-timeline-plugin'] },
     memory: { search: { provider: 'none' } },
     plugins: { allow: ['stella-timeline-plugin', 'memory-core', provider, 'openai'], load: { paths: [pluginDir] }, entries: {
-      'stella-timeline-plugin': { enabled: true, hooks: { allowConversationAccess: true, allowPromptInjection: true }, config: { legacyLogTimezone: 'Asia/Shanghai', proactiveGreeting: { enabled: true }, enableTrace: true } },
+      'stella-timeline-plugin': { enabled: true, hooks: { allowConversationAccess: true, allowPromptModification: true }, config: { legacyLogTimezone: 'Asia/Shanghai', proactiveGreeting: { enabled: true }, enableTrace: true } },
       'memory-core': { config: { dreaming: { enabled: false } } },
     } },
     logging: { level: 'debug', consoleLevel: 'warn', file: path.join(temp, 'gateway.log') },

@@ -2,7 +2,7 @@
 
 # OpenClaw Timeline Plugin
 
-Compatibility target: **OpenClaw 2026.10.9**, verified with **Node 24.22.1**. Other host versions are unverified. Upgrade setup on the original deployment host to capture `legacyLogTimezone`; existing explicit timezone and Hook policy settings are preserved. Daily Markdown and the normal Agent `memory_search` entry point remain shared. Internal semantic search is unavailable on this host version; Timeline continues with daily logs and permitted session history.
+Compatible with **OpenClaw `>=2026.11.10`** (plugin API floor; newer hosts are allowed). Current CI/smoke host: **OpenClaw 2026.12.10**, **Node >=24**. Requires `hooks.allowConversationAccess` and `hooks.allowPromptModification` (renamed from `allowPromptInjection` in OpenClaw 2026.11.10—run `openclaw doctor --fix` after host upgrades). Upgrade setup on the original deployment host to capture `legacyLogTimezone`; existing explicit timezone and Hook policy settings are preserved. Daily Markdown and the normal Agent `memory_search` entry point remain shared. This plugin does not use an internal semantic-search factory; Timeline continues with daily logs and permitted session history.
 
 ![Her](./assets/Her.webp)
 

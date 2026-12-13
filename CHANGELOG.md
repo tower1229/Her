@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.10.0]
+
+- **OpenClaw 兼容策略**：`openclaw.compat.pluginApi` / `install.minHostVersion` / peer 改为 `>=2026.11.10` 下限（官方 semver floor），不再钉死单一宿主版本；允许更新的 OpenClaw。
+- **Hook 权限键**：跟随宿主自 `2026.11.10` 起的重命名，全面使用 `hooks.allowPromptModification`（替代已退役的 `allowPromptInjection`）；setup / doctor / smoke / live 同步。
+- **构建/验收宿主**：开发依赖与 `build.openclawVersion` 升到已验证的 `2026.12.10`；smoke / live 按 pluginApi range 校验宿主，而非精确版本相等。
+
 ## [2.9.0]
 
 - **OpenClaw 2026.10.9**：把插件 API / 构建宿主钉到已验收的 `2026.10.9`，并完成该宿主上的 timeline 可靠性与工作区接线修复。

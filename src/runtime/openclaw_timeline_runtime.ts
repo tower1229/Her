@@ -180,15 +180,23 @@ function resolveWorkspaceDir(pluginApi: PluginApiLike, toolContext: PluginToolCo
   throw new Error('Timeline workspace unavailable in invocation context');
 }
 
-function isPromptInjectionAllowed(pluginApi: PluginApiLike): boolean {
-  const config = pluginApi.config as
-    | {
-        plugins?: {
-          entries?: Record<string, { hooks?: { allowPromptInjection?: boolean } }>;
-        };
-      }
-    | undefined;
-  return config?.plugins?.entries?.[TIMELINE_PLUGIN_ID]?.hooks?.allowPromptInjection !== false;
+function isPromptModificationAllowed(pluginApi: PluginApiLike): boolean {
+  const hooks = (
+    pluginApi.config as
+      | {
+          plugins?: {
+            entries?: Record<
+              string,
+              { hooks?: { allowPromptModification?: boolean; allowPromptInjection?: boolean } }
+            >;
+          };
+        }
+      | undefined
+  )?.plugins?.entries?.[TIMELINE_PLUGIN_ID]?.hooks;
+  // Prefer the post-2026.11.10 key; keep reading the retired alias for soft local checks.
+  if (typeof hooks?.allowPromptModification === 'boolean') return hooks.allowPromptModification;
+  if (typeof hooks?.allowPromptInjection === 'boolean') return hooks.allowPromptInjection;
+  return true;
 }
 
 function resolveConfiguredPath(workspaceDir: string, configuredPath: string | undefined, fallbackRelativePath: string): string {
@@ -854,7 +862,7 @@ function createTimelineResolveDependencies(
       parseMemoryFile(content, message => pluginApi.logger?.debug?.(message));
       return content;
     },
-    memorySearchStatus: { state: 'unavailable', reason: 'OpenClaw 2026.10.9 exposes no supported direct search factory to this plugin.' },
+    memorySearchStatus: { state: 'unavailable', reason: 'This plugin does not use a host direct memory-search factory; daily logs and session history remain the recall sources.' },
     personaContext: async () => {
       const loaded = await loadTimelinePersonaContractFromWorkspace(workspaceDir, {
         extractLegacyPersonaContract: legacyPersonaExtractor,
@@ -890,7 +898,7 @@ export function makeOpenClawTimelineBeforePromptBuildHook(pluginApi: PluginApiLi
     const runtimeConfig = resolvePluginRuntimeConfig(pluginApi.pluginConfig);
 
 
-    if (!runtimeConfig.enablePromptTimelineContext || !isPromptInjectionAllowed(pluginApi)) {
+    if (!runtimeConfig.enablePromptTimelineContext || !isPromptModificationAllowed(pluginApi)) {
       return undefined;
     }
 
@@ -944,7 +952,7 @@ export function makeOpenClawTimelineMessagePreprocessedHook(pluginApi: PluginApi
   return async (event: unknown) => {
     const incoming = event as Incoming;
     if (!incoming.context || !['received', 'preprocessed'].includes(incoming.action || '')) return;
-    // 2026.10.9 emits preprocessed for internal heartbeat turns as well. Only
+    // Host may emit preprocessed for internal heartbeat turns as well. Only
     // message:received establishes an inbound user message; never infer this
     // from the sender, session name, or prompt text (all can resemble a user).
     const id = readString(incoming.context.messageId);
@@ -1002,7 +1010,7 @@ export function makeOpenClawTimelineTransitionToolFactory(pluginApi: PluginApiLi
 
 export function makeOpenClawTimelineHeartbeatHook(pluginApi: PluginApiLike) {
   return async (event: PluginHeartbeatPromptContributionEvent, ctx: PluginToolContextLike) => {
-    if (!isPromptInjectionAllowed(pluginApi)) return;
+    if (!isPromptModificationAllowed(pluginApi)) return;
     const workspaceDir = resolveWorkspaceDir(pluginApi, ctx);
     return prepareProactiveGreetingHeartbeatContext({ prompt: '', messages: [] }, { ...ctx, workspaceDir, sessionKey: ctx.sessionKey || event.sessionKey, trigger: 'heartbeat' }, {
       workspaceDir, pluginConfig: pluginApi.pluginConfig, config: pluginApi.config, logger: pluginApi.logger,

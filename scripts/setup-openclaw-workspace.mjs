@@ -261,8 +261,15 @@ function patchOpenClawConfig(config, workspace, canonicalRootName) {
   entry.config.legacyLogTimezone ??= Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   entry.hooks ??= {};
   entry.hooks.allowConversationAccess ??= true;
-  entry.hooks.allowPromptInjection ??= true;
-  if (entry.hooks.allowConversationAccess === false || entry.hooks.allowPromptInjection === false) console.warn('Timeline hooks explicitly disabled; existing policy preserved.');
+  // OpenClaw >=2026.11.10 renamed allowPromptInjection -> allowPromptModification.
+  if (Object.hasOwn(entry.hooks, 'allowPromptInjection') && !Object.hasOwn(entry.hooks, 'allowPromptModification')) {
+    entry.hooks.allowPromptModification = entry.hooks.allowPromptInjection;
+  }
+  delete entry.hooks.allowPromptInjection;
+  entry.hooks.allowPromptModification ??= true;
+  if (entry.hooks.allowConversationAccess === false || entry.hooks.allowPromptModification === false) {
+    console.warn('Timeline hooks explicitly disabled; existing policy preserved.');
+  }
   return next;
 }
 

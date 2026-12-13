@@ -26,10 +26,24 @@ function readNpmPackFilename(stdout) {
   return filename;
 }
 
+function loadSemverSatisfies(hostRoot) {
+  return createRequire(path.join(hostRoot, 'package.json'))('semver').satisfies;
+}
+
+function assertHostSatisfiesPluginApi(hostRoot, hostVersion, pluginApiRange) {
+  assert.ok(
+    loadSemverSatisfies(hostRoot)(hostVersion, pluginApiRange, { includePrerelease: true }),
+    `OpenClaw host ${hostVersion} does not satisfy pluginApi ${pluginApiRange}`,
+  );
+}
+
 if (!process.argv.includes('--probe')) {
   // Explicit installation wins; do not silently test a different host on failure.
   const hostRoot = path.resolve(process.env.OPENCLAW_PACKAGE_ROOT || path.join(repoRoot, 'node_modules/openclaw'));
-  assert.equal(JSON.parse(fs.readFileSync(path.join(hostRoot, 'package.json'), 'utf8')).version, '2026.10.9');
+  const hostVersion = JSON.parse(fs.readFileSync(path.join(hostRoot, 'package.json'), 'utf8')).version;
+  const pluginApiRange = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')).openclaw?.compat?.pluginApi;
+  assert.equal(typeof pluginApiRange, 'string');
+  assertHostSatisfiesPluginApi(hostRoot, hostVersion, pluginApiRange);
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'her-host-smoke-'));
   try {
     const pluginRoot = path.join(temp, 'plugin');
@@ -57,28 +71,35 @@ if (!process.argv.includes('--probe')) {
   }
 } else {
   const [hostRoot, temp] = process.argv.slice(-2);
-  assert.equal(process.versions.node, '24.22.1', 'Acceptance must use Node 24.22.1');
+  assert.match(process.versions.node, /^24\./, `Acceptance requires Node 24.x, got ${process.versions.node}`);
+  const hostVersion = JSON.parse(fs.readFileSync(path.join(hostRoot, 'package.json'), 'utf8')).version;
   const dist = path.join(hostRoot, 'dist');
-  async function hostExport(prefix, name) {
-    const files = fs.readdirSync(dist).filter(n => n.startsWith(prefix) && /\.(?:mjs|js)$/.test(n));
+  async function hostExport(prefixes, name, options = {}) {
+    const prefixList = Array.isArray(prefixes) ? prefixes : [prefixes];
+    const files = fs.readdirSync(dist).filter(n =>
+      prefixList.some((prefix) => n.startsWith(prefix)) && /\.(?:mjs|js)$/.test(n),
+    );
     for (const file of files) {
       const source = fs.readFileSync(path.join(dist, file), 'utf8');
-      const alias = source.match(new RegExp('\\b' + name + ' as ([\\w$]+)'))?.[1];
-      if (!alias && !source.includes(`export function ${name}`)) continue;
+      if (!source.includes(name)) continue;
+      const alias = source.match(new RegExp(`\\b${name} as ([\\w$]+)`))?.[1]
+        || source.match(new RegExp(`([\\w$]+) as ${name}\\b`))?.[1];
       const mod = await import(pathToFileURL(path.join(dist, file)).href);
-      if (typeof (mod[alias] || mod[name]) === 'function') return mod[alias] || mod[name];
+      const resolved = mod[name] || (alias ? mod[alias] : undefined);
+      if (typeof resolved === 'function') return resolved;
     }
+    if (options.optional) return null;
     throw new Error(`Required host export missing: ${name}`);
   }
   const load = await hostExport('loader-', 'loadOpenClawPlugins');
-  const resolveTools = await hostExport('tools-', 'resolvePluginTools');
+  const resolveTools = await hostExport(['tools-', 'plugin-tools-', 'resolve-'], 'resolvePluginTools');
   const workspaceDir = path.join(temp, 'workspace');
   fs.mkdirSync(path.join(workspaceDir, 'memory'), { recursive: true });
   const config = {
     agents: { defaults: { workspace: workspaceDir } },
     memory: { search: { provider: 'none' } },
     plugins: { allow: [pluginId, 'memory-core'], load: { paths: [path.join(temp, 'plugin')] }, entries: {
-      [pluginId]: { enabled: true, hooks: { allowPromptInjection: true, allowConversationAccess: true }, config: { legacyLogTimezone: 'UTC' } },
+      [pluginId]: { enabled: true, hooks: { allowPromptModification: true, allowConversationAccess: true }, config: { legacyLogTimezone: 'UTC' } },
     } },
     tools: { profile: 'coding', alsoAllow: [pluginId] },
   };
@@ -109,7 +130,7 @@ if (!process.argv.includes('--probe')) {
   }
   console.log('Shared daily memory_search passed');
   const blockedConfig = structuredClone(config);
-  blockedConfig.plugins.entries[pluginId].hooks = { allowConversationAccess: false, allowPromptInjection: false };
+  blockedConfig.plugins.entries[pluginId].hooks = { allowConversationAccess: false, allowPromptModification: false };
   const blocked = await load({ config: blockedConfig, workspaceDir, cache: false, activate: false });
   const blockedHooks = blocked.typedHooks.filter(h => h.pluginId === pluginId);
   assert.ok(!blockedHooks.some(h => ['heartbeat_prompt_contribution', 'before_prompt_build'].includes(h.hookName)), `Host failed to gate prompt hooks: ${JSON.stringify(blockedHooks.map(h => h.hookName))}`);
@@ -117,8 +138,12 @@ if (!process.argv.includes('--probe')) {
   // it cannot count an unrelated outbound message as a successful greeting.
   for (const hook of blockedHooks) assert.equal(await hook.handler({ prompt: 'hi', messages: [] }, { workspaceDir }), undefined);
   console.log('Host hook policy gates passed; closing memory resources');
-  await (await hostExport('memory-', 'closeAllMemorySearchManagers'))();
-  await new Promise(resolve => process.stdout.write(JSON.stringify({ host: '2026.10.9', node: process.versions.node, plugin: plugin.status, tools: tools.map(t => t.name), hooks, hookPolicyGates: 'passed', sharedDailyRecall: 'passed (real default memory_search, lexical mode)', liveModel: 'not verified', liveChannel: 'not verified' }) + '\n', resolve));
+  const closeMemory =
+    await hostExport(['memory-', 'manager-runtime-', 'runtime-provider-'], 'closeAllMemorySearchManagers', { optional: true })
+    || await hostExport(['memory-', 'memory-host-'], 'closeActiveMemorySearchManagers', { optional: true });
+  if (typeof closeMemory === 'function') await closeMemory();
+  else console.log('Host memory cleanup export unavailable; skipping explicit close');
+  await new Promise(resolve => process.stdout.write(JSON.stringify({ host: hostVersion, node: process.versions.node, plugin: plugin.status, tools: tools.map(t => t.name), hooks, hookPolicyGates: 'passed', sharedDailyRecall: 'passed (real default memory_search, lexical mode)', liveModel: 'not verified', liveChannel: 'not verified' }) + '\n', resolve));
   // The standalone probe owns this process. The loaded host installs background
   // observers; after all assertions and memory close finish, end their lifetime.
   process.exit(0);

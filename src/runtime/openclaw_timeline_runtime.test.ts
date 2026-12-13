@@ -945,7 +945,7 @@ describe('openclaw timeline runtime factories', () => {
     expect(result).toBeUndefined();
   });
 
-  it('returns no prompt mutation when allowPromptInjection is disabled by policy', async () => {
+  it('returns no prompt mutation when allowPromptModification is disabled by policy', async () => {
     const handler = makeOpenClawTimelineBeforePromptBuildHook({
       workspaceDir: tmpDir,
       pluginConfig: {
@@ -956,7 +956,7 @@ describe('openclaw timeline runtime factories', () => {
           entries: {
             'stella-timeline-plugin': {
               hooks: {
-                allowPromptInjection: false,
+                allowPromptModification: false,
               },
             },
           },
