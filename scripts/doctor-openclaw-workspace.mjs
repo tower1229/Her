@@ -103,7 +103,11 @@ function main() {
     try {
       const entry = JSON.parse(readText(configPath)).plugins?.entries?.['stella-timeline-plugin'];
       if (entry && entry.hooks?.allowConversationAccess !== true) { console.log('[missing] hooks.allowConversationAccess must be true'); ok = false; }
-      if (entry?.hooks?.allowPromptInjection === false) { console.log('[disabled] hooks.allowPromptInjection'); ok = false; }
+      if (Object.hasOwn(entry?.hooks ?? {}, 'allowPromptInjection')) {
+        console.log('[outdated] hooks.allowPromptInjection was renamed to allowPromptModification; run openclaw doctor --fix or openclaw-timeline-setup');
+        ok = false;
+      }
+      if (entry?.hooks?.allowPromptModification === false) { console.log('[disabled] hooks.allowPromptModification'); ok = false; }
       const zone = entry?.config?.legacyLogTimezone;
       if (!zone) console.log('[warning] legacyLogTimezone is not fixed; rerun setup on the original deployment host');
       else { try { new Intl.DateTimeFormat('en-US', { timeZone: zone }); } catch { console.log('[invalid] legacyLogTimezone'); ok = false; } }
@@ -112,7 +116,7 @@ function main() {
       ok = false;
     }
   }
-  console.log('[info] Internal semantic search: unavailable on 2026.10.9; daily-log/session fallback active. Agent memory_search is unchanged.');
+  console.log('[info] Internal semantic search factory unused; daily-log/session fallback active. Agent memory_search is unchanged.');
 
   ok = check(
     'AGENTS contract',

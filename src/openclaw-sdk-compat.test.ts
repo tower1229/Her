@@ -63,8 +63,10 @@ describe('timeline plugin entry compatibility shape', () => {
     expect(manifest.tools).toBeUndefined();
     expect(pkg.openclaw.extensions).toEqual(['./dist/index.js']);
     expect(pkg.main).toBe('dist/index.js');
-    expect(pkg.openclaw.compat.pluginApi).toBe('2026.10.9');
-    expect(pkg.openclaw.build.openclawVersion).toBe('2026.10.9');
+    expect(pkg.openclaw.compat.pluginApi).toBe('>=2026.11.10');
+    expect(pkg.openclaw.install.minHostVersion).toBe('>=2026.11.10');
+    expect(pkg.openclaw.build.openclawVersion).toMatch(/^\d{4}\.\d+\.\d+/);
+    expect(pkg.peerDependencies.openclaw).toBe('>=2026.11.10');
   });
 
   it('wraps tool execution results in the content envelope expected by the OpenClaw runtime', async () => {
