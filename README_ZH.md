@@ -2,7 +2,7 @@
 
 # OpenClaw Timeline 插件
 
-兼容 **OpenClaw `>=2026.12.21`**（plugin API 下限，允许更新的宿主）。当前 CI/smoke 宿主：**OpenClaw 2026.12.21**，**Node >=24**。需要 `hooks.allowConversationAccess` 与 `hooks.allowPromptModification`（`openclaw-timeline-setup` 或 `openclaw doctor --fix` 会自动从旧字段 `allowPromptInjection` 迁移）。Timeline 事件、主动问候状态与人设提取缓存均直接持久化在 OpenClaw 原生插件状态库（`openKeyedStoreV2`）中，不再生成每日 Markdown 日记（`memory/YYYY-MM-DD.md`），也不修改工作区 `AGENTS.md` / `SOUL.md` / `HEARTBEAT.md`。
+兼容 **OpenClaw `>=2026.12.21`**（plugin API 下限，允许更新的宿主）。CI 使用 **OpenClaw 2026.12.21** 与 **Node 24.24.0**。该宿主要求 Node `>=24.16.0 <25 || >=26.1.0`。需要 `hooks.allowConversationAccess` 与 `hooks.allowPromptModification`（`openclaw-timeline-setup` 或 `openclaw doctor --fix` 会自动从旧字段 `allowPromptInjection` 迁移）。Timeline 事件、主动问候状态与人设提取缓存均直接持久化在 OpenClaw 原生插件状态库（`openKeyedStoreV2`）中，不再生成每日 Markdown 日记（`memory/YYYY-MM-DD.md`），也不修改工作区 `AGENTS.md` / `SOUL.md` / `HEARTBEAT.md`。
 
 ![Her](./assets/Her.webp)
 
@@ -86,48 +86,30 @@ openclaw plugins install clawhub:stella-timeline-plugin
 openclaw plugins enable stella-timeline-plugin
 ```
 
-### 2. 初始化 workspace
+### 2. 初始化工作区
 
-推荐直接执行：
-
-```bash
-npm exec --package=stella-timeline-plugin openclaw-timeline-setup -- --workspace ~/.openclaw/workspace
-```
-
-这条命令会仅修补 `~/.openclaw/openclaw.json`（或通过 `--openclaw-config` / `OPENCLAW_CONFIG_PATH` 指定的配置），不会改动 `AGENTS.md`、`SOUL.md`、`HEARTBEAT.md` 或 `memory/`：
-
-- 启用 `stella-timeline-plugin`
-- 配置 `hooks.allowConversationAccess` 与 `hooks.allowPromptModification`（并自动迁移旧版 `allowPromptInjection`）
-- 清理已废弃的旧插件配置键
-- 传入 `--enable-proactive-greeting` 时，一并开启 `proactiveGreeting` 与 OpenClaw `heartbeat`
-
-如果你只想检查配置、不想改 `openclaw.json`，可以加 `--no-configure-openclaw`。
-
-如果你已经有 persona skill 产出的 `persona/PERSONA_PROFILE.md`，把它放在 workspace 根目录下的 `persona/` 文件夹中即可。Timeline 会零 LLM 自动读取它（文件更新后自动感知刷新），只有在它不存在时才退回 legacy 缓存（存于 `openKeyedStoreV2`）。搬家、换工作、长期作息变化等持久人设变更会在 `timeline_transition` 返回中发出标准 `persona_effect` 载荷，由 Persona Plugin 通过 OpenClaw 原生 `after_tool_call` 钩子自动原子回写。
-
-如果你要启用主动问候（基于 OpenClaw 原生 `heartbeat_prompt_contribution` Hook 与 `openKeyedStoreV2` 状态，无需 `HEARTBEAT.md`），执行：
+先备份现有配置和状态。用 Node 24.24.0 或其他满足宿主要求的版本运行以下命令，将路径换成目标 agent 的工作区。
 
 ```bash
-npm exec --package=stella-timeline-plugin openclaw-timeline-setup -- --workspace ~/.openclaw/workspace --enable-proactive-greeting
+npm exec --package=stella-timeline-plugin -- openclaw-timeline-setup --workspace ~/.openclaw/workspace
+npm exec --package=stella-timeline-plugin -- openclaw-timeline-doctor --workspace ~/.openclaw/workspace
 ```
 
-或者手动在 `~/.openclaw/openclaw.json` 中配置 OpenClaw heartbeat：
+`setup` 更新 `openclaw.json` 中的插件配置，迁移旧权限键并保留显式关闭的权限。可用 `--openclaw-config <path>` 或 `OPENCLAW_CONFIG_PATH` 指定纯 JSON 配置。`--no-configure-openclaw` 跳过写入。`doctor` 只读，发现配置问题时以非零状态退出。两个命令都不会改动工作区里的 `AGENTS.md`、`SOUL.md`、`HEARTBEAT.md` 或 `memory/`。
 
-```json
-{
-  "agents": {
-    "defaults": {
-      "heartbeat": {
-        "every": "30m",
-        "target": "last",
-        "directPolicy": "allow",
-        "isolatedSession": true,
-        "lightContext": true
-      }
-    }
-  }
-}
+从 v2 升级时，请保留 `memory/engagement_state.json` 及其备份。旧 `canonicalMemoryRoot` 会迁移到 `legacyEngagementRoot`。首次读取时，每个 agent 会分别导入拒收、多人冲突及限频状态。预期文件缺失或损坏时暂停问候。预览版中无法确定归属的时间线记录会保留在原位置，不会自动分给任何 agent。详见[迁移说明](./docs/proactive-greeting.md)。
+
+#### 可选的主动问候
+
+新安装默认关闭。先检查 [OpenClaw Automations](https://docs.openclaw.ai/gateway/heartbeat) 里已有的 `Proactive check` 及所有者私聊目标。如果还有旧的 `heartbeat` 配置，先运行 `openclaw doctor --fix`，核对迁移后的任务。
+
+```bash
+openclaw automations list --all
+openclaw automations show <job-id>
+npm exec --package=stella-timeline-plugin -- openclaw-timeline-setup --workspace ~/.openclaw/workspace --enable-proactive-greeting --agent main --automation-id <job-id>
 ```
+
+将 `main` 和 `<job-id>` 替换成核对过的 agent 与任务 ID。命令会启用选中的现有任务并回读状态。它不会创建、重排或更改投递地址。任务已删除、身份不明确或目标不符合要求时停止。重命名或迁移过的任务请在自检时也传入 `--automation-id`。
 
 ### 3. 直接开始聊天
 
@@ -141,24 +123,20 @@ npm exec --package=stella-timeline-plugin openclaw-timeline-setup -- --workspace
 ## 可选自检
 
 ```bash
-npm exec --package=stella-timeline-plugin openclaw-timeline-doctor -- --workspace ~/.openclaw/workspace
+npm exec --package=stella-timeline-plugin -- openclaw-timeline-doctor --workspace ~/.openclaw/workspace
 ```
 
 ## 本机快速同步
 
-如果你正在这个仓库里本地迭代、想一键同步到当前 WSL 的 OpenClaw 环境做实测，可以直接执行：
+在源码仓库运行 `npm ci --ignore-scripts` 后执行以下命令。它会构建 `dist/`，按 `npm pack` 文件清单更新插件和工作区技能，并写入 v3 配置。主动问候默认关闭。
 
 ```bash
 npm run sync:local-openclaw
 ```
 
-它会自动：
+默认配置对应 `~/.openclaw/extensions/stella-timeline-plugin`、`~/.openclaw/workspace/skills/timeline-skill` 和 `~/.openclaw/openclaw.json`。切换到隔离安装时，在 `--` 后分别传入 `--extension-dir`、`--workspace` 和 `--config`。状态目录优先使用 `OPENCLAW_STATE_DIR`，未设置时取配置文件的父目录。
 
-- 构建最新 `dist/`
-- 同步到 `~/.openclaw/extensions/stella-timeline-plugin`
-- 刷新 `~/.openclaw/workspace/skills/timeline-skill`
-- 运行 workspace setup 刷新 `openclaw.json` 配置
-- 收紧插件与 skill 目录权限，避免因为权限过宽被 OpenClaw 拒绝加载
+路径重叠、链接或已有安装无法识别时，同步会中止。只替换清单内有改动的文件，保留其他文件，包括旧版本遗留文件。被替换的文件默认备份到各目标目录下的 `.timeline-backup-*`，传入 `--no-backup` 可在成功后移除本次备份。同步前请单独备份配置和状态，并停止本机 Gateway，避免读取到更新中的文件。
 
 ## 文档入口
 

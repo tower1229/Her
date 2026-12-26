@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { createInMemoryKeyedStoreV2 } from '../storage/keyed_store_adapter';
+import { createInMemoryKeyedStoreV2 } from '../testing/in_memory_keyed_store';
 import { TimelineEventStore } from '../storage/timeline_event_store';
 import { TimelineEventV3 } from '../lib/types';
 import { PERSONA_LIFECYCLE_PROTOCOL, handlePersonaLifecycleAfterToolCall } from './persona_lifecycle_hook';

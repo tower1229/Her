@@ -1,0 +1,98 @@
+{
+  "projectName": "stella-timeline-plugin",
+  "repoSlug": "tower1229/Her",
+  "visibility": "oss",
+  "projectType": "cli",
+  "requiredFiles": [
+    "README.md",
+    "README_ZH.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "CODE_OF_CONDUCT.md",
+    "SECURITY.md",
+    ".github/ISSUE_TEMPLATE/bug_report.md",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/pull_request_template.md",
+    "openclaw.plugin.json",
+    "bin/openclaw-timeline-setup.mjs",
+    "bin/openclaw-timeline-doctor.mjs",
+    "timeline-operation-api.ts",
+    ".github/workflows/ci.yml"
+  ],
+  "readmeFiles": [
+    "README.md",
+    "README_ZH.md",
+    "CONTRIBUTING.md",
+    "CODE_OF_CONDUCT.md",
+    "SECURITY.md",
+    ".github/ISSUE_TEMPLATE/bug_report.md",
+    "docs/architecture.md",
+    "docs/proactive-greeting.md",
+    "docs/timeline-consumption-protocol.md",
+    "docs/timeline-llm-runtime-boundary.md",
+    "docs/testing-guide.md"
+  ],
+  "gates": [
+    {
+      "name": "typecheck",
+      "command": "npm run typecheck"
+    },
+    {
+      "name": "test",
+      "command": "npm test",
+      "env": {
+        "TZ": "UTC"
+      },
+      "expectOutput": "Test Suites:\\s+\\d+ passed, \\d+ total\\s+Tests:\\s+\\d+ passed, \\d+ total"
+    },
+    {
+      "name": "build",
+      "command": "npm run build",
+      "phase": "build"
+    }
+  ],
+  "customChecks": [
+    {
+      "name": "diff-check",
+      "command": [
+        "git",
+        "diff",
+        "--check",
+        "master",
+        "--"
+      ]
+    },
+    {
+      "name": "development-dependencies",
+      "purpose": "test",
+      "command": "npm run test:deps",
+      "expectOutput": "Development dependency contracts passed"
+    },
+    {
+      "name": "test-shanghai",
+      "purpose": "test",
+      "command": "npm run test:unit",
+      "env": {
+        "TZ": "Asia/Shanghai"
+      },
+      "expectOutput": "Test Suites:\\s+\\d+ passed, \\d+ total\\s+Tests:\\s+\\d+ passed, \\d+ total"
+    },
+    {
+      "name": "packed-plugin-gateway",
+      "purpose": "test",
+      "command": "npm run test:e2e",
+      "env": {
+        "TZ": "UTC"
+      },
+      "expectOutput": "Gateway E2E passed:.*\"passed\":true",
+      "requiredWhen": [
+        "^(src/|bin/|scripts/|index\\.ts|timeline-operation-api\\.ts|package(-lock)?\\.json|openclaw\\.plugin\\.json)"
+      ]
+    },
+    {
+      "name": "production-dependencies",
+      "command": "npm audit --omit=dev --audit-level=low --fetch-retries=1 --fetch-timeout=15000"
+    }
+  ]
+}

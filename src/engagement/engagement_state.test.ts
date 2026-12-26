@@ -1,4 +1,4 @@
-import { createInMemoryKeyedStoreV2 } from '../storage/keyed_store_adapter';
+import { createInMemoryKeyedStoreV2 } from '../testing/in_memory_keyed_store';
 import {
   EngagementStateStore,
   EngagementStateV3,

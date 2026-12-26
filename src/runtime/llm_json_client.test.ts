@@ -34,6 +34,7 @@ describe('createLlmJsonClient (TC-07.2)', () => {
       outputSchema: { type: 'object' },
     });
     expect(res.mode).toBe('isolated');
+    expect(client.callCount).toBe(2);
     expect(res.data).toEqual({ fallback: true });
     expect(complete).toHaveBeenCalledTimes(2);
     expect((complete.mock.calls[1][0] as Record<string, unknown>).model).toBeUndefined();

@@ -2,7 +2,7 @@
 
 # OpenClaw Timeline Plugin
 
-Compatible with **OpenClaw `>=2026.12.21`** (plugin API floor; newer hosts are allowed). Current CI/smoke host: **OpenClaw 2026.12.21**, **Node >=24**. Requires `hooks.allowConversationAccess` and `hooks.allowPromptModification` (automatically migrated from `allowPromptInjection` by `openclaw-timeline-setup` or `openclaw doctor --fix`). Timeline events, engagement state, and persona cache are stored natively in OpenClaw's plugin state store (`openKeyedStoreV2`), without creating daily Markdown logs (`memory/YYYY-MM-DD.md`) or patching `AGENTS.md` / `SOUL.md` / `HEARTBEAT.md`.
+Compatible with **OpenClaw `>=2026.12.21`** (plugin API floor; newer hosts are allowed). CI uses **OpenClaw 2026.12.21** with **Node 24.24.0**. This host requires Node `>=24.16.0 <25 || >=26.1.0`. Requires `hooks.allowConversationAccess` and `hooks.allowPromptModification` (automatically migrated from `allowPromptInjection` by `openclaw-timeline-setup` or `openclaw doctor --fix`). Timeline events, engagement state, and persona cache are stored natively in OpenClaw's plugin state store (`openKeyedStoreV2`), without creating daily Markdown logs (`memory/YYYY-MM-DD.md`) or patching `AGENTS.md` / `SOUL.md` / `HEARTBEAT.md`.
 
 ![Her](./assets/Her.webp)
 
@@ -87,46 +87,28 @@ openclaw plugins enable stella-timeline-plugin
 
 ### 2. Initialize your workspace
 
-Recommended:
+Back up your current configuration and state. Use Node 24.24.0 or another version supported by your host. Pass the selected agent’s workspace to both commands.
 
 ```bash
-npm exec --package=stella-timeline-plugin openclaw-timeline-setup -- --workspace ~/.openclaw/workspace
+npm exec --package=stella-timeline-plugin -- openclaw-timeline-setup --workspace ~/.openclaw/workspace
+npm exec --package=stella-timeline-plugin -- openclaw-timeline-doctor --workspace ~/.openclaw/workspace
 ```
 
-This command patches `~/.openclaw/openclaw.json` (or the path passed via `--openclaw-config` / `OPENCLAW_CONFIG_PATH`) without touching `AGENTS.md`, `SOUL.md`, `HEARTBEAT.md`, or `memory/`:
+Setup updates the plugin settings in `openclaw.json`, migrates the old permission key and preserves explicit denials. Point `--openclaw-config <path>` or `OPENCLAW_CONFIG_PATH` at a plain JSON file. Use `--no-configure-openclaw` to skip writes. Doctor is read-only and exits nonzero on configuration errors. Neither command edits `AGENTS.md`, `SOUL.md`, `HEARTBEAT.md` or `memory/`.
 
-- enables `stella-timeline-plugin`
-- configures `hooks.allowConversationAccess` and `hooks.allowPromptModification` (and migrates legacy `allowPromptInjection`)
-- cleans up deprecated legacy plugin config keys
-- optionally enables `proactiveGreeting` + OpenClaw `heartbeat` when you pass `--enable-proactive-greeting`
+On a v2 upgrade, keep `memory/engagement_state.json` and its backups. Setup carries `canonicalMemoryRoot` over to `legacyEngagementRoot`. Each agent imports opt-outs, contact conflicts and throttles on first use. Missing expected files or invalid data block greetings. Unscoped preview timeline records stay untouched and hidden because their owner is unknown. See the [migration guide](./docs/proactive-greeting.md).
 
-If you only want to inspect/validate without touching `openclaw.json`, pass `--no-configure-openclaw`.
+#### Optional proactive greetings
 
-If you already have `persona/PERSONA_PROFILE.md`, place it under the workspace root `persona/` directory. Timeline reads it automatically (zero LLM, auto-refreshed on file updates) and caches legacy fallback extractions in OpenClaw's plugin state store (`openKeyedStoreV2`). Durable persona changes (such as relocation or career change) are emitted in `timeline_transition` results (`persona_effect`) for Persona Plugin's `after_tool_call` listener to apply atomically.
-
-To enable proactive greeting (driven by OpenClaw's `heartbeat_prompt_contribution` hook and `openKeyedStoreV2` state, with no `HEARTBEAT.md` needed), run:
+Greetings start disabled on fresh installs. Review the existing `Proactive check` and its owner DM destination in [OpenClaw Automations](https://docs.openclaw.ai/gateway/heartbeat). If the old `heartbeat` config is present, run `openclaw doctor --fix` first and inspect the migrated job.
 
 ```bash
-npm exec --package=stella-timeline-plugin openclaw-timeline-setup -- --workspace ~/.openclaw/workspace --enable-proactive-greeting
+openclaw automations list --all
+openclaw automations show <job-id>
+npm exec --package=stella-timeline-plugin -- openclaw-timeline-setup --workspace ~/.openclaw/workspace --enable-proactive-greeting --agent main --automation-id <job-id>
 ```
 
-Or configure OpenClaw's heartbeat explicitly in `~/.openclaw/openclaw.json`:
-
-```json
-{
-  "agents": {
-    "defaults": {
-      "heartbeat": {
-        "every": "30m",
-        "target": "last",
-        "directPolicy": "allow",
-        "isolatedSession": true,
-        "lightContext": true
-      }
-    }
-  }
-}
-```
+Substitute the verified agent and job ID. Setup enables the selected existing job, then reads it back. It never creates, reschedules or retargets jobs. A missing or ambiguous job or an unsafe destination stops setup. For renamed or migrated jobs, pass `--automation-id` to doctor as well.
 
 ### 3. Start chatting
 
@@ -139,24 +121,20 @@ Try asking:
 ## Optional health check
 
 ```bash
-npm exec --package=stella-timeline-plugin openclaw-timeline-doctor -- --workspace ~/.openclaw/workspace
+npm exec --package=stella-timeline-plugin -- openclaw-timeline-doctor --workspace ~/.openclaw/workspace
 ```
 
 ## Local Quick Sync
 
-If you are iterating in this repo and want to push the latest code into your local WSL OpenClaw environment for real testing, run:
+Run this command from a checkout after `npm ci --ignore-scripts`. It builds `dist/`, copies only files listed by `npm pack`, updates the workspace skill, and applies the v3 configuration with proactive greetings disabled by default.
 
 ```bash
 npm run sync:local-openclaw
 ```
 
-It will:
+With the default profile it targets `~/.openclaw/extensions/stella-timeline-plugin`, `~/.openclaw/workspace/skills/timeline-skill` and `~/.openclaw/openclaw.json`. To use a separate installation, specify `--extension-dir`, `--workspace` and `--config` after `--`. The state directory defaults to `OPENCLAW_STATE_DIR` or the configuration file's parent directory.
 
-- build the latest `dist/`
-- sync into `~/.openclaw/extensions/stella-timeline-plugin`
-- refresh `~/.openclaw/workspace/skills/timeline-skill`
-- rerun workspace setup so `openclaw.json` stays configured
-- tighten permissions so OpenClaw does not reject the plugin for being too broadly writable
+The command refuses overlapping destinations, links and unrecognized installations. Only changed package files are replaced. Other files, including obsolete files, remain untouched. Replaced files are kept in a private `.timeline-backup-*` directory beneath each target unless you pass `--no-backup`. Keep a separate backup of your configuration and state. Stop the local Gateway before syncing to avoid reading a partial update.
 
 ## Documentation
 

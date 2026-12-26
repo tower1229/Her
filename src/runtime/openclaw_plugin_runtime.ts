@@ -1,123 +1,25 @@
-import * as path from 'path';
-import type { AnyAgentTool, OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
-import { KeyedAsyncQueue } from 'openclaw/plugin-sdk/core';
-import { TIMELINE_PLUGIN_ID, TIMELINE_PLUGIN_VERSION } from '../plugin_metadata';
-import { TimelineEventV3 } from '../lib/types';
-import { KeyedStoreV2Like, createInMemoryKeyedStoreV2 } from '../storage/keyed_store_adapter';
-import { TIMELINE_EVENTS_NAMESPACE, TimelineEventStore } from '../storage/timeline_event_store';
-import {
-  ENGAGEMENT_STATE_NAMESPACE,
-  EngagementStateStore,
-  EngagementStateV3,
-} from '../engagement/engagement_state';
-import {
-  handleTypedMessageReceived,
-  handleTypedMessageSent,
-  prepareProactiveHeartbeatContribution,
-  TypedMessageReceivedEvent,
-  TypedMessageSentEvent,
-} from '../engagement/engagement_hooks';
-import {
-  PERSONA_CACHE_NAMESPACE,
-  PersonaCacheRecord,
-  createLegacyPersonaExtractor,
-} from '../persona/extract_legacy_persona_contract';
-import { loadTimelinePersonaContractFromWorkspace } from '../persona/load_persona_contract';
-import { createLlmJsonClient, LlmCompleteRuntimeLike } from './llm_json_client';
-import { runBackgroundExtraction } from './background_extractor';
+import { KeyedAsyncQueue, type AnyAgentTool, type OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
+import { buildConversationStickinessFromMessages, extractMessageText, messageRole } from '../core/conversation_context';
 import {
   buildDynamicTimelinePromptContext,
   buildSilentBackgroundNote,
   buildStaticTimelineSystemGuidance,
   shouldInjectDetailedTimelineContext,
 } from '../core/prompt_context';
-import { buildConversationStickinessFromMessages } from '../core/conversation_context';
 import {
-  timelineResolve,
-  timelineResolveToolSpec,
-  TimelineResolveInput,
-} from '../tools/timeline_resolve';
-import { formatTimestampInTimeZone } from '../lib/time-utils';
-import {
-  PERSONA_LIFECYCLE_TOOL_NAMES,
-  handlePersonaLifecycleAfterToolCall,
-} from './persona_lifecycle_hook';
-import {
-  timelineTransition,
-  timelineTransitionToolSpec,
-  TimelineTransitionInput,
-} from '../tools/timeline_transition';
+  declineGreeting,
+  handleTypedMessageReceived,
+  handleTypedMessageSent,
+  prepareProactiveHeartbeatContribution,
+} from '../engagement/engagement_hooks';
+import { TIMELINE_PLUGIN_ID, TIMELINE_PLUGIN_VERSION } from '../plugin_metadata';
+import { timelineResolve, timelineResolveToolSpec, type TimelineResolveInput } from '../tools/timeline_resolve';
+import { timelineTransition, timelineTransitionToolSpec, type TimelineTransitionInput } from '../tools/timeline_transition';
+import { runBackgroundExtraction } from './background_extractor';
+import { PERSONA_LIFECYCLE_TOOL_NAMES, handlePersonaLifecycleAfterToolCall } from './persona_lifecycle_hook';
+import { createTimelineRuntime, type TimelineRuntime } from './timeline_scope';
 
-export interface TimelineV3RuntimeConfig {
-  enableTrace: boolean;
-  traceLogPath?: string;
-  enablePromptTimelineContext: boolean;
-  promptTimelineLookbackHours: number;
-  promptTimelineMacroThresholdMinutes: number;
-  enableAsyncExtraction: boolean;
-  llmTimeoutMs: number;
-}
-
-function readBool(val: unknown, fallback: boolean): boolean {
-  return typeof val === 'boolean' ? val : fallback;
-}
-
-function readInt(val: unknown, fallback: number): number {
-  return Number.isInteger(val) && Number(val) > 0 ? Number(val) : fallback;
-}
-
-function readStr(val: unknown): string | undefined {
-  return typeof val === 'string' && val.trim() ? val.trim() : undefined;
-}
-
-export function resolveRuntimeConfig(pluginConfig?: Record<string, unknown>): TimelineV3RuntimeConfig {
-  return {
-    enableTrace: readBool(pluginConfig?.enableTrace, true),
-    traceLogPath: readStr(pluginConfig?.traceLogPath),
-    enablePromptTimelineContext: readBool(pluginConfig?.enablePromptTimelineContext, true),
-    promptTimelineLookbackHours: readInt(pluginConfig?.promptTimelineLookbackHours, 72),
-    promptTimelineMacroThresholdMinutes: readInt(pluginConfig?.promptTimelineMacroThresholdMinutes, 120),
-    enableAsyncExtraction: readBool(pluginConfig?.enableAsyncExtraction, true),
-    llmTimeoutMs: readInt(pluginConfig?.llmTimeoutMs, 45_000),
-  };
-}
-
-function openRetainedStore<T>(api: OpenClawPluginApi, namespace: string): KeyedStoreV2Like<T> {
-  try {
-    if (typeof api.runtime?.state?.openKeyedStoreV2 === 'function') {
-      return api.runtime.state.openKeyedStoreV2<T>({
-        namespace,
-        retention: 'retained',
-      }) as unknown as KeyedStoreV2Like<T>;
-    }
-  } catch (error) {
-    api.logger?.warn?.(
-      `openKeyedStoreV2 unavailable for ${namespace}; using in-memory fallback: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-  return createInMemoryKeyedStoreV2<T>();
-}
-
-export function resolveWorkspaceDir(api: OpenClawPluginApi, ctx?: { workspaceDir?: string; sessionKey?: string }): string {
-  if (ctx?.workspaceDir) return path.resolve(ctx.workspaceDir);
-  const apiWorkspace = (api as unknown as { workspaceDir?: string }).workspaceDir;
-  if (apiWorkspace) return path.resolve(apiWorkspace);
-  const defaultWorkspace = (api.config as { agents?: { defaults?: { workspace?: string } } } | undefined)
-    ?.agents?.defaults?.workspace;
-  if (typeof defaultWorkspace === 'string' && defaultWorkspace.trim()) {
-    return path.resolve(defaultWorkspace.trim());
-  }
-  const agentId = ctx?.sessionKey?.match(/^agent:([^:]+):/)?.[1] || 'main';
-  try {
-    if (typeof api.runtime?.agent?.resolveAgentWorkspaceDir === 'function' && api.config) {
-      return path.resolve(api.runtime.agent.resolveAgentWorkspaceDir(api.config, agentId));
-    }
-  } catch {
-    // Fallback to resolvePath below.
-  }
-  if (typeof api.resolvePath === 'function') return path.resolve(api.resolvePath('.'));
-  return path.resolve(process.cwd());
-}
+export { resolveRuntimeConfig, resolveWorkspaceDir, type TimelineV3RuntimeConfig } from './timeline_scope';
 
 function wrapToolPayload(payload: unknown) {
   return {
@@ -126,100 +28,43 @@ function wrapToolPayload(payload: unknown) {
   };
 }
 
-export function registerTimelineV3Plugin(api: OpenClawPluginApi): void {
-  const runtimeCfg = resolveRuntimeConfig(api.pluginConfig);
-  const eventStore = new TimelineEventStore(openRetainedStore<TimelineEventV3>(api, TIMELINE_EVENTS_NAMESPACE));
-  const engagementStore = new EngagementStateStore(openRetainedStore<EngagementStateV3>(api, ENGAGEMENT_STATE_NAMESPACE));
-  const personaCacheStore = openRetainedStore<PersonaCacheRecord>(api, PERSONA_CACHE_NAMESPACE);
-  const llmClient = createLlmJsonClient(api.runtime?.llm as unknown as LlmCompleteRuntimeLike | undefined);
-  const sessionQueue = new KeyedAsyncQueue();
-
-  const currentTimeForWorkspace = async (workspaceDir?: string, agentId = 'main') => {
-    let preferredTz: string | undefined;
-    if (workspaceDir) {
-      try {
-        const loaded = await loadPersona(workspaceDir, agentId, false);
-        preferredTz = loaded.contract.identity.home_timezone;
-      } catch {
-        // Fallback to host timezone.
-      }
-    }
-    return formatTimestampInTimeZone(new Date(), preferredTz);
-  };
-
-  const loadPersona = async (workspaceDir: string, agentId = 'main', allowLegacyLlm = true) => {
-    const loaded = await loadTimelinePersonaContractFromWorkspace(workspaceDir, {
-      ...(allowLegacyLlm ? { extractLegacyPersonaContract: createLegacyPersonaExtractor(llmClient, agentId) } : {}),
-      cacheStore: personaCacheStore,
-      maxAttempts: 2,
-    });
-    return {
-      contract: loaded.contract,
-      should_constrain_generation: loaded.should_constrain_generation,
-    };
-  };
-
-  // 1. Tool: timeline_resolve (stable Stella-Selfie & historical recall contract)
-  api.registerTool((ctx) => ({
+function registerTools(api: OpenClawPluginApi, { scope }: TimelineRuntime): void {
+  api.registerTool(ctx => ({
     label: timelineResolveToolSpec.name,
     name: timelineResolveToolSpec.name,
     description: timelineResolveToolSpec.description,
     parameters: timelineResolveToolSpec.inputSchema as AnyAgentTool['parameters'],
     outputSchema: timelineResolveToolSpec.outputSchema,
-    execute: async (_callId: string, params: unknown) => {
-      const workspaceDir = resolveWorkspaceDir(api, ctx);
-      const agentId = ctx?.agentId || 'main';
-      const result = await timelineResolve((params || {}) as TimelineResolveInput, {
-        store: eventStore,
-        currentTime: () => currentTimeForWorkspace(workspaceDir, agentId),
-        personaContext: () => loadPersona(workspaceDir, agentId),
-        llmClient,
-        agentId,
-        macroThresholdMinutes: runtimeCfg.promptTimelineMacroThresholdMinutes,
-        lookbackHours: runtimeCfg.promptTimelineLookbackHours,
-        traceLogPath: runtimeCfg.enableTrace ? runtimeCfg.traceLogPath : undefined,
-        llmTimeoutMs: runtimeCfg.llmTimeoutMs,
-      });
-      return wrapToolPayload(result);
+    async execute(_callId: string, params: unknown) {
+      return wrapToolPayload(await timelineResolve((params ?? {}) as TimelineResolveInput, scope(ctx)));
     },
   }));
 
-  // 2. Tool: timeline_transition (zero-LLM structured path + single-shot LLM directive + Zhuang-Yan after_tool_call emission)
-  api.registerTool((ctx) => ({
+  api.registerTool(ctx => ({
     label: timelineTransitionToolSpec.name,
     name: timelineTransitionToolSpec.name,
     description: timelineTransitionToolSpec.description,
     parameters: timelineTransitionToolSpec.inputSchema as AnyAgentTool['parameters'],
     outputSchema: timelineTransitionToolSpec.outputSchema,
-    execute: async (_callId: string, params: unknown) => {
-      const workspaceDir = resolveWorkspaceDir(api, ctx);
-      const agentId = ctx?.agentId || 'main';
-      const result = await timelineTransition((params || {}) as TimelineTransitionInput, {
-        store: eventStore,
-        currentTime: () => currentTimeForWorkspace(workspaceDir, agentId),
-        personaContext: () => loadPersona(workspaceDir, agentId),
-        workspaceDir,
-        agentId,
-        llmClient,
-        traceLogPath: runtimeCfg.enableTrace ? runtimeCfg.traceLogPath : undefined,
-        llmTimeoutMs: runtimeCfg.llmTimeoutMs,
-      });
-      return wrapToolPayload(result);
+    async execute(_callId: string, params: unknown) {
+      return wrapToolPayload(await timelineTransition((params ?? {}) as TimelineTransitionInput, scope(ctx)));
     },
   }));
+}
 
-  // 3. Non-exclusive memory prompt supplement (replaces invasive AGENTS.md/SOUL.md patching)
+function registerMemory(api: OpenClawPluginApi, { scope, config }: TimelineRuntime): void {
   if (typeof api.registerMemoryPromptSupplement === 'function') {
     api.registerMemoryPromptSupplement(() => [
-      'Timeline v3: Recent 72h lived events and active scene anchors are injected automatically; use timeline_resolve for older history or selfie visual anchors, and timeline_transition for explicit state changes.',
+      `Timeline v3: Recent ${config.promptTimelineLookbackHours}h lived events and active scene anchors are injected automatically; use timeline_resolve for older history or selfie visual anchors, and timeline_transition for explicit state changes.`,
     ]);
   }
 
-  // 4. Non-exclusive memory corpus supplement (exposes structured timeline events to host corpus queries)
   if (typeof api.registerMemoryCorpusSupplement === 'function') {
     api.registerMemoryCorpusSupplement({
-      async search({ query, maxResults = 5 }) {
-        const hits = await eventStore.queryEvents({ keyword: query, limit: maxResults });
+      async search(params) {
+        const { query, maxResults = 5 } = params;
+        const { store } = scope(params);
+        const hits = await store.queryEvents({ keyword: query, limit: maxResults });
         return hits.map((evt) => ({
           corpus: TIMELINE_PLUGIN_ID,
           path: `timeline/${evt.event_id}`,
@@ -231,9 +76,11 @@ export function registerTimelineV3Plugin(api: OpenClawPluginApi): void {
           updatedAt: evt.timestamp,
         }));
       },
-      async get({ lookup }) {
+      async get(params) {
+        const { lookup } = params;
+        const { store } = scope(params);
         const id = String(lookup || '').replace(/^timeline\//, '');
-        const evt = await eventStore.getEventById(id);
+        const evt = await store.getEventById(id);
         if (!evt) return null;
         const content = JSON.stringify(evt, null, 2);
         return {
@@ -251,23 +98,23 @@ export function registerTimelineV3Plugin(api: OpenClawPluginApi): void {
     });
   }
 
-  // 5. Session extension projection for active timeline state
   if (typeof api.session?.state?.registerSessionExtension === 'function') {
     api.session.state.registerSessionExtension({
       namespace: 'timeline_active',
       description: 'Active lived scene projection owned by stella-timeline-plugin v3.',
     });
   }
+}
 
-  // 6. Zero-LLM /timeline status command
+function registerStatusCommand(api: OpenClawPluginApi, { scope }: TimelineRuntime): void {
   if (typeof api.registerCommand === 'function') {
     api.registerCommand({
       name: 'timeline',
       description: 'Inspect current Timeline v3 active state and recent event count without invoking an LLM.',
-      handler: async () => {
-        const workspaceDir = resolveWorkspaceDir(api, {});
-        const { now } = await currentTimeForWorkspace(workspaceDir, 'main');
-        const win = await eventStore.listRecentWindow(now, runtimeCfg.promptTimelineLookbackHours);
+      handler: async (ctx) => {
+        const { store, currentTime, lookbackHours } = scope(ctx);
+        const { now } = await currentTime();
+        const win = await store.listRecentWindow(now, lookbackHours);
         return {
           text: JSON.stringify({
             plugin: TIMELINE_PLUGIN_ID,
@@ -285,186 +132,139 @@ export function registerTimelineV3Plugin(api: OpenClawPluginApi): void {
       },
     });
   }
+}
 
-  // 7. Typed Hook: before_prompt_build (zero-LLM intent-tiered timeline injection; silent background on casual greetings)
+function registerPromptContext(api: OpenClawPluginApi, { scope, config }: TimelineRuntime): void {
   api.on('before_prompt_build', async (event, ctx) => {
-    if (!runtimeCfg.enablePromptTimelineContext) return undefined;
+    if (!config.enablePromptTimelineContext) return;
     try {
-      const workspaceDir = resolveWorkspaceDir(api, ctx);
-      const agentId = ctx?.agentId || 'main';
-      const personaLoaded = await loadPersona(workspaceDir, agentId, false);
-      const { now, timezone } = formatTimestampInTimeZone(new Date(), personaLoaded.contract.identity.home_timezone);
-      const recentWindow = await eventStore.listRecentWindow(
-        now,
-        runtimeCfg.promptTimelineLookbackHours,
-        7,
-        runtimeCfg.promptTimelineMacroThresholdMinutes,
-      );
-      const messages = event.messages || [];
-      let userPrompt = typeof event.prompt === 'string' ? event.prompt.trim() : '';
-      if (!userPrompt && Array.isArray(messages)) {
-        for (let i = messages.length - 1; i >= 0; i -= 1) {
-          const msg = messages[i] as { role?: unknown; content?: unknown; text?: unknown } | null;
-          if (msg && msg.role === 'user') {
-            if (typeof msg.content === 'string') userPrompt = msg.content.trim();
-            else if (typeof msg.text === 'string') userPrompt = msg.text.trim();
-            else if (Array.isArray(msg.content)) {
-              userPrompt = msg.content
-                .map((p) => (typeof p === 'string' ? p : (p && typeof p === 'object' && typeof (p as { text?: unknown }).text === 'string' ? (p as { text: string }).text : '')))
-                .filter(Boolean)
-                .join('\n')
-                .trim();
-            }
-            if (userPrompt) break;
-          }
-        }
+      const { store, personaContext, currentTime, lookbackHours } = scope(ctx);
+      const { contract } = await personaContext();
+      const { now, timezone } = await currentTime();
+      const window = await store.listRecentWindow(now, lookbackHours);
+      const messages = event.messages ?? [];
+      const prompt = event.prompt?.trim() || extractMessageText(messages.findLast(msg => messageRole(msg) === 'user'));
+      const guidance = buildStaticTimelineSystemGuidance();
+      if (!shouldInjectDetailedTimelineContext(prompt)) {
+        const note = buildSilentBackgroundNote(window.activeInstant, window.activeMacro);
+        return { prependSystemContext: note ? guidance + '\n' + note : guidance };
       }
-
-      if (!shouldInjectDetailedTimelineContext(userPrompt)) {
-        const silentNote = buildSilentBackgroundNote(recentWindow.activeInstant, recentWindow.activeMacro);
-        return {
-          prependSystemContext: silentNote
-            ? `${buildStaticTimelineSystemGuidance()}\n${silentNote}`
-            : buildStaticTimelineSystemGuidance(),
-        };
-      }
-
-      const conversation = buildConversationStickinessFromMessages(messages, now, 10);
       return {
-        prependSystemContext: buildStaticTimelineSystemGuidance(),
+        prependSystemContext: guidance,
         prependContext: buildDynamicTimelinePromptContext({
-          nowIso: now,
-          timezone,
-          activeInstant: recentWindow.activeInstant,
-          activeMacro: recentWindow.activeMacro,
-          recentEvents: recentWindow.recentEvents,
-          persona: personaLoaded.contract,
-          conversation,
+          nowIso: now, timezone,
+          activeInstant: window.activeInstant,
+          activeMacro: window.activeMacro,
+          recentEvents: window.recentEvents,
+          persona: contract,
+          conversation: buildConversationStickinessFromMessages(messages, now, 10),
         }),
       };
-    } catch (error) {
-      api.logger?.debug?.(
-        `timeline before_prompt_build degraded: ${error instanceof Error ? error.message : String(error)}`,
-      );
+    } catch {
+      api.logger?.debug?.('Timeline prompt context unavailable.');
       return undefined;
     }
   }, { priority: 0 });
+}
 
-  // 8. Typed Hook: agent_end (awaited inside OpenClaw's async side-effect scope so openKeyedStoreV2 is not aborted)
+function registerExtraction(api: OpenClawPluginApi, { scope, config }: TimelineRuntime): void {
+  const queue = new KeyedAsyncQueue();
   api.on('agent_end', async (event, ctx) => {
-    if (!runtimeCfg.enableAsyncExtraction || !event?.success) return;
-    const workspaceDir = resolveWorkspaceDir(api, ctx);
-    const agentId = ctx?.agentId || 'main';
-    const queueKey = ctx?.sessionKey || 'default';
-    await sessionQueue
-      .enqueue(queueKey, async () => {
-        const res = await runBackgroundExtraction(
-          { messages: event.messages || [], agentId, sessionKey: ctx?.sessionKey },
-          {
-            store: eventStore,
-            llmClient,
-            currentTime: () => currentTimeForWorkspace(workspaceDir, agentId),
-            personaContext: () => loadPersona(workspaceDir, agentId, false),
-            lookbackHours: runtimeCfg.promptTimelineLookbackHours,
-            llmTimeoutMs: Math.min(runtimeCfg.llmTimeoutMs, 22_000),
-          },
-        );
-        api.logger?.info?.(
-          `timeline agent_end extract: extracted=${res.extracted} written=${res.written} reason=${res.reason}`,
-        );
-      })
-      .catch((error) => {
-        const parts: string[] = [];
-        let cur: unknown = error;
-        for (let depth = 0; cur && depth < 4; depth += 1) {
-          if (cur instanceof Error) {
-            const code = (cur as Error & { code?: unknown }).code;
-            parts.push(`${code ? `[${String(code)}] ` : ''}${cur.message}`);
-            cur = (cur as Error & { cause?: unknown }).cause;
-          } else {
-            parts.push(String(cur));
-            break;
-          }
-        }
-        api.logger?.warn?.(`timeline agent_end background extraction failed: ${parts.join(' <- ')}`);
+    if (!config.enableAsyncExtraction || !event?.success) return;
+    try {
+      const invocation = scope(ctx);
+      const queueKey = invocation.partition + (ctx.sessionKey || 'default');
+      // OpenClaw closes the side-effect scope on return, so await queued state operations.
+      await queue.enqueue(queueKey, async () => {
+        const result = await runBackgroundExtraction({
+          messages: event.messages ?? [], agentId: invocation.agentId, sessionKey: ctx.sessionKey,
+        }, invocation);
+        const reason = result.reason.split(':', 1)[0];
+        api.logger?.info?.(`timeline agent_end extract: extracted=${result.extracted} written=${result.written} reason=${reason}`);
       });
+    } catch {
+      api.logger?.warn?.('Timeline background extraction failed.');
+    }
   });
+}
 
-  // 9. Typed Hook: heartbeat_prompt_contribution (Proactive Greeting v3, zero HEARTBEAT.md)
+function registerGreetings(api: OpenClawPluginApi, { scope }: TimelineRuntime): void {
   api.on('heartbeat_prompt_contribution', async (event, ctx) => {
-    const workspaceDir = resolveWorkspaceDir(api, ctx);
-    const agentId = ctx?.agentId || event.agentId || 'main';
+    const greeting = api.pluginConfig?.proactiveGreeting as { enabled?: boolean; agentId?: string } | undefined;
+    if (greeting?.enabled !== true) return;
+    const selected = greeting.agentId?.trim().toLowerCase();
+    if (!selected && Object.keys(api.config?.agents?.entries ?? {}).length > 1) {
+      api.logger?.warn?.('Select proactiveGreeting.agentId before using greetings in a multi-agent installation.');
+      return;
+    }
+    let invocation: ReturnType<typeof scope>;
+    try {
+      invocation = scope(ctx, event);
+    } catch {
+      api.logger?.warn?.('Timeline greeting skipped because the agent or workspace could not be verified.');
+      return declineGreeting('scope_unavailable');
+    }
+    const { workspaceDir, agentId, store, currentTime, personaContext, greetingDeps } = invocation;
+    if (selected && selected !== agentId) return;
     return prepareProactiveHeartbeatContribution(
       {
-        workspaceDir,
-        sessionKey: ctx?.sessionKey || event.sessionKey,
-        runId: ctx?.runId,
-        channel: ctx?.channel,
-        channelId: ctx?.channelId,
-        accountId: ctx?.accountId,
-        chatId: ctx?.chatId,
+        workspaceDir, sessionKey: ctx.sessionKey || event.sessionKey, runId: ctx.runId,
+        channel: ctx.channel, channelId: ctx.channelId, accountId: ctx.accountId, chatId: ctx.chatId,
       },
       {
-        workspaceDir,
-        store: engagementStore,
-        pluginConfig: api.pluginConfig,
-        hostConfig: api.config,
+        ...greetingDeps(),
+        onUnavailable: () => api.logger?.warn?.('Timeline greeting skipped because state could not be verified.'),
         activeTimelineEvent: async () => {
-          const { now } = await currentTimeForWorkspace(workspaceDir, agentId);
-          const win = await eventStore.listRecentWindow(now, 24);
-          return win.activeInstant || win.activeMacro;
+          const { now } = await currentTime();
+          const window = await store.listRecentWindow(now, 24);
+          return window.activeInstant ?? window.activeMacro;
         },
-        personaContract: async () => (await loadPersona(workspaceDir, agentId, false)).contract,
+        personaContract: async () => (await personaContext()).contract,
       },
     );
   });
 
-  // 10. Typed Hook: after_tool_call for Zhuang-Yan initialization/rebuild cold-start seeding (HER-6)
+  api.on('message_received', async (event, ctx) => {
+    await handleTypedMessageReceived(event, ctx, scope(ctx, event).greetingDeps());
+  });
+
+  api.on('message_sent', async (event, ctx) => {
+    await handleTypedMessageSent(event, ctx, scope(ctx, event).greetingDeps());
+  });
+}
+
+function registerPersonaLifecycle(api: OpenClawPluginApi, { scope }: TimelineRuntime): void {
   api.on(
     'after_tool_call',
     async (event, ctx) => {
       try {
-        const workspaceDir = resolveWorkspaceDir(api, ctx);
+        const { workspaceDir, agentId, store } = scope(ctx);
         const res = await handlePersonaLifecycleAfterToolCall({
           event,
+          agentId,
           workspaceDir,
-          eventStore,
+          eventStore: store,
         });
         if (res.handled) {
           api.logger?.info?.(
             `timeline persona lifecycle hook: reason=${res.reason} eventId=${res.eventId}`,
           );
         }
-      } catch (error) {
-        api.logger?.warn?.(
-          `timeline persona lifecycle hook failed safely: ${error instanceof Error ? error.message : String(error)}`,
-        );
+      } catch {
+        api.logger?.warn?.('Timeline persona lifecycle hook failed.');
       }
     },
     { matcher: [...PERSONA_LIFECYCLE_TOOL_NAMES] },
   );
+}
 
-  // 11. Typed Hook: message_received (replaces legacy registerHook)
-  api.on('message_received', async (event, ctx) => {
-    const workspaceDir = resolveWorkspaceDir(api, ctx as { workspaceDir?: string; sessionKey?: string });
-    await handleTypedMessageReceived(event as unknown as TypedMessageReceivedEvent, ctx, {
-      workspaceDir,
-      store: engagementStore,
-      pluginConfig: api.pluginConfig,
-      hostConfig: api.config,
-    });
-  });
-
-  // 12. Typed Hook: message_sent (proactive delivery confirmation)
-  api.on('message_sent', async (event, ctx) => {
-    const workspaceDir = resolveWorkspaceDir(api, {
-      sessionKey: event.sessionKey || (ctx as { sessionKey?: string }).sessionKey,
-    });
-    await handleTypedMessageSent(event as unknown as TypedMessageSentEvent, ctx, {
-      workspaceDir,
-      store: engagementStore,
-      pluginConfig: api.pluginConfig,
-      hostConfig: api.config,
-    });
-  });
+export function registerTimelineV3Plugin(api: OpenClawPluginApi): void {
+  const runtime = createTimelineRuntime(api);
+  registerTools(api, runtime);
+  registerMemory(api, runtime);
+  registerStatusCommand(api, runtime);
+  registerPromptContext(api, runtime);
+  registerExtraction(api, runtime);
+  registerGreetings(api, runtime);
+  registerPersonaLifecycle(api, runtime);
 }

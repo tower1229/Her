@@ -12,7 +12,7 @@ describe('trace_log v3', () => {
       expect(appendTraceLog({ trace_id: 't1', outcome: 'ok' }, logPath)).toBe(true);
       const lines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
       expect(lines).toHaveLength(1);
-      expect(JSON.parse(lines[0]).trace_id).toBe('t1');
+      expect(JSON.parse(lines.join('\n')).trace_id).toBe('t1');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

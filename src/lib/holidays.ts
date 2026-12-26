@@ -4,7 +4,7 @@
  * Data sourced from Nager.Date API by scripts/generate-holidays.mjs.
  * No network requests or file I/O at runtime.
  */
-import { HolidayCountryCode } from './country';
+import type { HolidayCountryCode } from './country';
 import { GENERATED_HOLIDAYS } from './holidays.generated';
 
 /**
@@ -16,13 +16,15 @@ export function getHoliday(dateStr: string, countryCode: HolidayCountryCode = 'C
   const dateMatch = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (!dateMatch) return null;
 
-  const year = dateMatch[1];
-  const targetDate = `${year}-${dateMatch[2]}-${dateMatch[3]}`;
-  const key = `${year}-${countryCode}`;
-
-  const entries = GENERATED_HOLIDAYS[key];
+  const year = Number(dateMatch[1]);
+  const date = dateMatch[0];
+  const entries = GENERATED_HOLIDAYS[year + '-' + countryCode];
   if (!entries) return null;
+  const match = entries.find(entry => entry.date === date);
+  if (match) return match.name;
 
-  const found = entries.find(h => h.date === targetDate);
-  return found ? found.name : null;
+  // Observed New Year holidays can be recorded in the neighboring year's response.
+  if (!date.endsWith('-12-31') && !date.endsWith('-01-01')) return null;
+  const neighbor = date.endsWith('-12-31') ? year + 1 : year - 1;
+  return GENERATED_HOLIDAYS[neighbor + '-' + countryCode]?.find(entry => entry.date === date)?.name ?? null;
 }

@@ -1,3 +1,6 @@
+import { emptyPersonaContract } from '../persona/persona_contract';
+import { formatTimestampInTimeZone } from '../lib/time-utils';
+import { resolveCountryCodeFromPersona } from '../lib/country';
 import { validateAndNormalizeEvent, checkSceneDiversityHint } from './event_guard';
 import {
   buildDynamicTimelinePromptContext,
@@ -93,10 +96,7 @@ describe('event_guard, prompt_context, and conversation_context (TC-01 / TC-05 /
     expect(shouldInjectDetailedTimelineContext('走吧去散步')).toBe(true);
   });
 
-  it('enforces persona appearance non_triggers, exercise default, and scene implausibility guards (HER-3 & HER-4)', async () => {
-    const { emptyPersonaContract } = await import('../persona/persona_contract');
-    const { formatTimestampInTimeZone } = await import('../lib/time-utils');
-    const { resolveCountryCodeFromPersona } = await import('../lib/country');
+  it('enforces persona appearance non_triggers, exercise default, and scene implausibility guards (HER-3 & HER-4)', () => {
 
     const persona = emptyPersonaContract();
     persona.identity.home_city = '深圳';

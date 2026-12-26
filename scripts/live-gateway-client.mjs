@@ -3,26 +3,45 @@
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
-import readline from 'node:readline';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as pause } from 'node:timers/promises';
 
 const require = createRequire(path.join(process.env.OPENCLAW_PACKAGE_ROOT, 'package.json'));
 const { GatewayClient } = await import(pathToFileURL(require.resolve('openclaw/plugin-sdk/gateway-runtime')).href);
-const emit = value => process.stdout.write('HER_RPC ' + JSON.stringify(value) + '\n');
+const chats = new Map();
 const client = new GatewayClient({
   url: process.env.HER_LIVE_GATEWAY_URL,
   token: process.env.OPENCLAW_GATEWAY_TOKEN,
   clientName: 'cli', mode: 'cli', role: 'operator',
   scopes: ['operator.admin'],
-  onHelloOk: () => emit({ ready: true }),
-  onConnectError: error => emit({ connectionError: error.message }),
+  onHelloOk: () => process.send({ ready: true }),
+  onEvent: ({ event, payload }) => {
+    if (event === 'chat' && ['final', 'aborted', 'error'].includes(payload?.state)) {
+      const { runId, state, sessionKey } = payload;
+      chats.set(runId, { runId, state, sessionKey });
+    }
+  },
+  onConnectError: () => process.send({ error: 'Gateway connection failed' }),
 });
 client.start();
-const input = readline.createInterface({ input: process.stdin });
-input.on('line', async line => {
-  const request = JSON.parse(line);
+
+// The parent sends one turn at a time. A terminal event may race the RPC response.
+process.on('message', async ({ sessionKey, message }) => {
   try {
-    const result = await client.request(request.method, request.params, { timeoutMs: request.timeout });
-    emit({ id: request.id, result });
-  } catch (error) { emit({ id: request.id, error: error.message }); }
+    const admission = await client.request('chat.send', {
+      sessionKey, message, idempotencyKey: randomUUID(),
+    }, { timeoutMs: 60_000 });
+    const id = admission?.runId;
+    if (!id) return process.send({ error: 'Missing chat admission ID' });
+    const deadline = Date.now() + 45_000;
+    while (!chats.has(id) && Date.now() < deadline) await pause(100);
+    process.send(chats.get(id) ?? { error: 'No terminal event for admitted chat' });
+    chats.delete(id);
+  } catch {
+    process.send({ error: 'Gateway chat.send failed' });
+  }
 });
-input.on('close', async () => { await client.stopAndWait({ timeoutMs: 3000 }); process.exit(); });
+process.on('disconnect', async () => {
+  await client.stopAndWait({ timeoutMs: 3000 });
+  process.exit();
+});

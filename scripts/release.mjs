@@ -1,10 +1,7 @@
 #!/usr/bin/env node
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { repoRoot, runNpm } from './plugin-package.mjs';
 import fs from 'node:fs';
-
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function syncPluginVersion() {
   const pkgPath = path.join(repoRoot, 'package.json');
@@ -43,24 +40,6 @@ function syncPluginMetadataVersion() {
   }
 }
 
-function npmCommand() {
-  return process.platform === 'win32' ? 'npm.cmd' : 'npm';
-}
-
-function run(command, args) {
-  const useShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(command);
-  const result = spawnSync(command, args, {
-    cwd: repoRoot,
-    stdio: 'inherit',
-    shell: useShell,
-    env: { ...process.env },
-  });
-
-  if (result.status !== 0) {
-    throw new Error(`Command failed: ${command} ${args.join(' ')}`);
-  }
-}
-
 function printHelp() {
   console.log([
     'Usage: npm run release -- [npm publish args]',
@@ -85,10 +64,10 @@ function main() {
   syncPluginVersion();
   syncPluginMetadataVersion();
 
-  run(npmCommand(), ['run', 'generate:holidays']);
-  run(npmCommand(), ['run', 'verify']);
-  run(npmCommand(), ['run', 'test:smoke']);
-  run(npmCommand(), ['publish', ...publishArgs]);
+  runNpm(['run', 'generate:holidays']);
+  runNpm(['run', 'verify']);
+  runNpm(['run', 'test:smoke']);
+  runNpm(['publish', ...publishArgs]);
 }
 
 try {

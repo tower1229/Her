@@ -6,6 +6,42 @@ import {
 } from './persona_contract_validator';
 
 describe('persona_contract_validator', () => {
+  it.each([
+    { schema_version: '0.1' }, { identity: null }, { soul: { values: 'quiet' } },
+    { memory: { ...emptyPersonaContract().memory, long_term_habits: [false, { text: 'coffee' }] } },
+    { scene: { ...emptyPersonaContract().scene, plausible_locations: [123] } },
+  ])('rejects incomplete or damaged stored contracts %j without throwing', patch => {
+    expect(validatePersonaContract({ ...emptyPersonaContract(), ...patch }).ok).toBe(false);
+  });
+
+  it('rejects out-of-domain model values and never coerces objects into persona text', () => {
+    const payload = { schema_version: '1.0', soul: { closeness_preference: 'unknown' } };
+    expect(validateCandidatePersonaContractPayload(payload).ok).toBe(false);
+    const contract = normalizeCandidatePersonaContract({
+      soul: { values: [false, 123, { text: 'x' }, ' thoughtful '] },
+    });
+    expect(contract.soul.values).toEqual(['thoughtful']);
+    expect(validateCandidatePersonaContractPayload({ schema_version: '1.0', soul: { values: 'one' } }).ok).toBe(false);
+  });
+
+  it('recognizes every list section independently and never counts metadata as a constraint', () => {
+    const empty = emptyPersonaContract();
+    empty.rich = { display_name: 'Test' };
+    expect(hasPersonaConstraints(empty)).toBe(false);
+    for (const [section, fields] of Object.entries(empty)) {
+      if (!fields || typeof fields !== 'object') continue;
+      for (const [key, value] of Object.entries(fields)) {
+        if (!Array.isArray(value)) continue;
+        const payload = { schema_version: '1.0', [section]: { [key]: [' green tea '] } };
+        expect(validateCandidatePersonaContractPayload(payload).ok).toBe(true);
+        const normalized = normalizeCandidatePersonaContract(payload);
+        expect(normalized).toMatchObject({ [section]: { [key]: ['green tea'] } });
+        expect(hasPersonaConstraints(normalized)).toBe(true);
+        expect(validatePersonaContract(normalized).ok).toBe(true);
+      }
+    }
+  });
+
   it('accepts a minimal well-formed contract', () => {
     const contract = {
       ...emptyPersonaContract(),

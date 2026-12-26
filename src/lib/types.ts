@@ -2,7 +2,8 @@ import { ActivityMode } from './timeline_semantics';
 
 export type TimelineEventStatus = 'active' | 'completed' | 'truncated';
 export type TimelineEventSource = 'explicit_transition' | 'async_agent_end' | 'resolve_generated';
-export type TimelineSocialContext = 'alone' | 'with_friends' | 'in_conversation' | 'public' | 'unknown';
+export const SOCIAL_CONTEXTS = ['alone', 'with_friends', 'in_conversation', 'public', 'unknown'] as const;
+export type TimelineSocialContext = typeof SOCIAL_CONTEXTS[number];
 
 export interface TimelineEventV3 {
   schema_version: '3.0';

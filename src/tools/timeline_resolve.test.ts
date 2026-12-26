@@ -1,8 +1,9 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { createInMemoryKeyedStoreV2 } from '../storage/keyed_store_adapter';
-import { TimelineEventStore } from '../storage/timeline_event_store';
+import { createInMemoryKeyedStoreV2 } from '../testing/in_memory_keyed_store';
+import { searchHistoricalCandidates } from './timeline_resolution_policy';
+import { makeTimelineEventKey, TimelineEventStore } from '../storage/timeline_event_store';
 import { TimelineEventV3 } from '../lib/types';
 import { emptyPersonaContract } from '../persona/persona_contract';
 import { timelineResolve } from './timeline_resolve';
@@ -33,6 +34,28 @@ function seedEvent(overrides: Partial<TimelineEventV3> = {}): TimelineEventV3 {
 }
 
 describe('timelineResolve v3 (TC-02 / TC-04 / TC-05 / TC-09 / TC-12.2)', () => {
+  it('bounds historical scoring, keeps newer ties, and excludes future and unscoped rows', async () => {
+    const backend = createInMemoryKeyedStoreV2<TimelineEventV3>();
+    const store = new TimelineEventStore(backend, 'owner:');
+    const now = '2026-12-25T06:00:00Z';
+    const full = jest.spyOn(backend, 'entries').mockRejectedValue(new Error('PLUGIN_STATE_LIMIT_EXCEEDED'));
+    const pages = jest.spyOn(backend, 'entriesInKeyRange');
+    for (let i = -1; i <= 4096; i++) {
+      const event = seedEvent({
+        event_id: String(i), timestamp: new Date(Date.parse(now) - i * 1000).toISOString(),
+        action: i === 4095 ? 'orchid tea' : i < 0 || i >= 4096 ? 'orchid tea honey' : 'tea',
+      });
+      await backend.register('owner:' + makeTimelineEventKey(event), event);
+    }
+    const old = seedEvent({ event_id: 'unscoped', action: 'orchid tea honey' });
+    await backend.register(makeTimelineEventKey(old), old);
+    const hits = await searchHistoricalCandidates(store, 'tea orchid honey', 15, now);
+    expect(hits.map(event => event.event_id)).toEqual(['4095', ...Array.from({ length: 14 }, (_, i) => String(i))]);
+    expect(pages).toHaveBeenCalledTimes(64);
+    expect(pages.mock.calls.every(([page]) => page.limit === 64 && page.order === 'desc')).toBe(true);
+    expect(full).not.toHaveBeenCalled();
+  });
+
   it('returns INVALID_INPUT for blank query (TC-12.2)', async () => {
     const store = new TimelineEventStore(createInMemoryKeyedStoreV2<TimelineEventV3>());
     const res = await timelineResolve(
@@ -248,7 +271,7 @@ describe('timelineResolve v3 (TC-02 / TC-04 / TC-05 / TC-09 / TC-12.2)', () => {
     expect(res.ok).toBe(true);
     expect(res.resolution_summary.writes_attempted).toBe(0);
     expect(res.result?.consumption.fact.status).toBe('empty');
-    expect(await store.listAllEvents()).toHaveLength(0);
+    expect(await store.queryEvents()).toHaveLength(0);
   });
 
   it('allows empty query in read_only_fast, falls back to keyword hit without llmClient, persists trace when requested, and blocks guard-violating generation', async () => {
@@ -337,7 +360,7 @@ describe('timelineResolve v3 (TC-02 / TC-04 / TC-05 / TC-09 / TC-12.2)', () => {
       );
       expect(blocked.ok).toBe(true);
       expect(blocked.result?.consumption.fact.status).toBe('empty');
-      expect(await store.listAllEvents()).toHaveLength(1);
+      expect(await store.queryEvents()).toHaveLength(1);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

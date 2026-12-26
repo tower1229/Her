@@ -2,59 +2,38 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-
-function commandName(name) {
-  return process.platform === 'win32' ? `${name}.cmd` : name;
-}
-
-function run(command, args, options = {}) {
-  const result = spawnSync(command, args, {
-    cwd: repoRoot,
-    encoding: options.capture ? 'utf8' : undefined,
-    stdio: options.capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
-    shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(command),
-    env: { ...process.env },
-  });
-
-  if (result.status !== 0) {
-    if (options.capture) {
-      if (result.stdout) process.stdout.write(result.stdout);
-      if (result.stderr) process.stderr.write(result.stderr);
-    }
-    throw new Error(`Command failed: ${command} ${args.join(' ')}`);
-  }
-
-  return options.capture ? String(result.stdout || '').trim() : '';
-}
-
-function hasCommand(command) {
-  const lookup = process.platform === 'win32' ? 'where.exe' : 'which';
-  return spawnSync(lookup, [command], { stdio: 'ignore' }).status === 0;
-}
-
-function clawhubCommand() {
-  if (hasCommand('clawhub')) {
-    return { command: commandName('clawhub'), prefix: [] };
-  }
-  return {
-    command: commandName('npx'),
-    prefix: ['-y', 'clawhub'],
-  };
-}
+import { execFileSync } from 'node:child_process';
+import { packPlugin, repoRoot, runNpm } from './plugin-package.mjs';
 
 function gitOutput(args) {
-  return run('git', args, { capture: true });
+  return execFileSync('git', args, { cwd: repoRoot, encoding: 'utf8', windowsHide: true }).trim();
+}
+
+// Reuse an installed CLI without invoking .cmd via a shell. Pin the fallback
+// so both validation and publication use the same package version.
+function runClawHub(args) {
+  const options = { cwd: repoRoot, stdio: 'inherit', windowsHide: true };
+  if (process.platform !== 'win32') {
+    try {
+      return execFileSync('clawhub', args, options);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  } else {
+    for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+      const cli = path.join(dir, 'node_modules/clawhub/bin/clawdhub.js');
+      if (fs.existsSync(cli)) return execFileSync(process.execPath, [cli, ...args], options);
+    }
+  }
+  runNpm(['exec', '--yes', '--ignore-scripts', '--package=clawhub@0.28.3', '--', 'clawhub', ...args]);
 }
 
 function normalizedRepositoryUrl() {
   const remote = gitOutput(['config', '--get', 'remote.origin.url']);
-  const sshMatch = remote.match(/^git@github\.com:(.+?)(?:\.git)?$/);
-  if (sshMatch) return `https://github.com/${sshMatch[1].replace(/\.git$/, '')}`;
-  return remote.replace(/^git\+/, '').replace(/\.git$/, '');
+  const value = remote.replace(/^git@github\.com:/, 'https://github.com/').replace(/^git\+/, '');
+  const url = URL.parse(value);
+  if (!url?.hostname) throw new Error('Expected a repository URL for ClawHub source attribution.');
+  return 'https://' + url.host + url.pathname.replace(/\.git$/, '');
 }
 
 function parseArgs(argv) {
@@ -66,8 +45,9 @@ function parseArgs(argv) {
       continue;
     }
     if (arg === '--owner') {
-      options.owner = argv[index + 1] || '';
-      index += 1;
+      const owner = argv[++index];
+      if (!owner?.trim() || owner.startsWith('-')) throw new Error('Missing value for --owner');
+      options.owner = owner;
       continue;
     }
     if (arg === '--help' || arg === '-h') {
@@ -100,58 +80,32 @@ function main() {
   }
 
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-  const validationDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stella-clawhub-validation-'));
-  let artifactPath = '';
+  runNpm(['run', 'generate:holidays']);
+  runNpm(['run', 'verify']);
+  runNpm(['run', 'test:smoke']);
 
+  if (options.publish && gitOutput(['status', '--porcelain'])) {
+    throw new Error('Release preparation changed tracked files. Commit the generated output before publishing.');
+  }
+
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'stella-clawhub-validation-'));
   try {
-    run(commandName('npm'), ['run', 'generate:holidays']);
-    run(commandName('npm'), ['run', 'verify']);
-    run(commandName('npm'), ['run', 'test:smoke']);
-
-    if (options.publish && gitOutput(['status', '--porcelain'])) {
-      throw new Error('Release preparation changed tracked files. Commit the generated output before publishing.');
-    }
-
-    const clawhub = clawhubCommand();
-    run(clawhub.command, [
-      ...clawhub.prefix,
-      'package',
-      'validate',
-      '--out',
-      validationDir,
-      '.',
-    ]);
-
-    const packedName = run(commandName('npm'), ['pack', '--silent'], { capture: true })
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .at(-1);
-    if (!packedName) throw new Error('npm pack did not return an artifact name.');
-    artifactPath = path.join(repoRoot, packedName);
-
+    runClawHub(['package', 'validate', '--out', temp, '.']);
+    const artifactPath = path.join(temp, packPlugin(temp).filename);
     const publishArgs = [
-      ...clawhub.prefix,
-      'package',
-      'publish',
-      '--family',
-      'code-plugin',
-      '--source-repo',
-      normalizedRepositoryUrl(),
-      '--source-commit',
-      gitOutput(['rev-parse', 'HEAD']),
-      '--source-ref',
-      gitOutput(['branch', '--show-current']),
+      'package', 'publish', artifactPath, '--family', 'code-plugin',
+      '--source-repo', normalizedRepositoryUrl(),
+      '--source-commit', gitOutput(['rev-parse', 'HEAD']),
+      '--source-ref', gitOutput(['branch', '--show-current']),
       '--json',
     ];
     if (options.owner) publishArgs.push('--owner', options.owner);
     if (!options.publish) publishArgs.push('--dry-run');
-    publishArgs.push(artifactPath);
 
     console.log(`${options.publish ? 'Publishing' : 'Dry-running'} ${pkg.name}@${pkg.version} on ClawHub.`);
-    run(clawhub.command, publishArgs);
+    runClawHub(publishArgs);
   } finally {
-    fs.rmSync(validationDir, { recursive: true, force: true });
-    if (artifactPath) fs.rmSync(artifactPath, { force: true });
+    fs.rmSync(temp, { recursive: true, force: true });
   }
 }
 

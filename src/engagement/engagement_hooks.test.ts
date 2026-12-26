@@ -1,5 +1,5 @@
-import { createInMemoryKeyedStoreV2 } from '../storage/keyed_store_adapter';
-import { EngagementStateStore, EngagementStateV3 } from './engagement_state';
+import { createInMemoryKeyedStoreV2 } from '../testing/in_memory_keyed_store';
+import { createDefaultEngagementState, EngagementStateStore, type EngagementStateV3, makeEngagementStateKey } from './engagement_state';
 import {
   handleTypedMessageReceived,
   handleTypedMessageSent,
@@ -7,6 +7,33 @@ import {
 } from './engagement_hooks';
 
 describe('engagement_hooks v3 — typed hooks & no HEARTBEAT.md (TC-11.3 ~ TC-11.6)', () => {
+  it('treats message IDs as conversation-local and never lets a second contact clear a refusal', async () => {
+    const workspaceDir = '/ws/two-contacts';
+    const store = new EngagementStateStore(createInMemoryKeyedStoreV2<EngagementStateV3>());
+    const deps = { store, workspaceDir };
+    await handleTypedMessageReceived({ from: 'ann', content: '不要主动联系我', messageId: '1' }, {}, deps);
+    await handleTypedMessageReceived({ from: 'bob', content: '可以主动联系我', messageId: '1' }, {}, deps);
+    expect(await store.load(workspaceDir)).toMatchObject({ proactive_opt_out: true, contact_scope_status: 'conflict' });
+  });
+
+  it('reserves only one concurrent heartbeat and skips disabled scene and persona reads', async () => {
+    const workspaceDir = '/ws/race';
+    const store = new EngagementStateStore(createInMemoryKeyedStoreV2<EngagementStateV3>());
+    const load = jest.fn(async () => null);
+    const deps = { store, workspaceDir, activeTimelineEvent: load, personaContract: load };
+    expect(await prepareProactiveHeartbeatContribution({ workspaceDir }, deps)).toBeUndefined();
+    expect(load).not.toHaveBeenCalled();
+    const pluginConfig = { proactiveGreeting: { enabled: true, userTimezone: 'UTC' } };
+    await handleTypedMessageReceived({ from: 'ann', content: 'hello', timestamp: Date.parse('2026-12-24T10:00:00Z') }, {}, deps);
+    const results = await Promise.all(['one', 'two'].map(sessionKey =>
+      prepareProactiveHeartbeatContribution({ workspaceDir, sessionKey }, {
+        ...deps, pluginConfig, now: () => new Date('2026-12-25T10:00:00Z'),
+      }),
+    ));
+    expect(results.filter(r => r?.prependContext?.includes('send is ALLOWED'))).toHaveLength(1);
+    expect(results.filter(r => r?.prependContext?.includes('pending_send_inflight'))).toHaveLength(1);
+  });
+
   it('handles opt-out, opt-in, single-user guard, pending correlation, and scene-enriched greeting', async () => {
     const store = new EngagementStateStore(createInMemoryKeyedStoreV2<EngagementStateV3>());
     const pluginConfig = { proactiveGreeting: { enabled: true, userTimezone: 'Asia/Shanghai' } };
@@ -76,6 +103,45 @@ describe('engagement_hooks v3 — typed hooks & no HEARTBEAT.md (TC-11.3 ~ TC-11
     expect((await store.load(ws)).contact_scope_status).toBe('conflict');
   });
 
+  it.each([
+    { schema_version: 'future' }, { state_revision: -1 }, { proactive_opt_out: null },
+    { contact_scope_status: 'broken' }, { legacy_migration: 'invalid' },
+    { unanswered_proactive_count: -1 }, { last_proactive_checkin_at: 'invalid' },
+    { pending_proactive_send: null }, { pending_proactive_send: true }, { recent_inbound_dedupe_keys: ['ok', false] },
+  ])('declines on invalid persisted state %j and preserves it for recovery', async patch => {
+    const backend = createInMemoryKeyedStoreV2<EngagementStateV3>();
+    const workspaceDir = '/ws/damaged';
+    const key = makeEngagementStateKey(workspaceDir);
+    const damaged = {
+      ...createDefaultEngagementState('Asia/Shanghai'), legacy_migration: 'fresh',
+      last_user_message_at: '2026-12-20T01:00:00Z', ...patch,
+    } as EngagementStateV3;
+    await backend.register(key, damaged);
+    const store = new EngagementStateStore(backend);
+    const result = await prepareProactiveHeartbeatContribution({ workspaceDir }, {
+      workspaceDir, store, now: () => new Date('2026-12-25T04:00:00Z'),
+      pluginConfig: { proactiveGreeting: { enabled: true, userTimezone: 'Asia/Shanghai' } },
+    });
+    expect(result?.prependContext).toContain('NO_REPLY');
+    expect(result?.prependContext).toContain('state_unavailable');
+    expect(await backend.lookup(key)).toEqual(damaged);
+    await expect(store.load(workspaceDir)).rejects.toThrow('Invalid engagement state');
+  });
+
+  it('requests a quiet result if durable state cannot be checked', async () => {
+    const backend = createInMemoryKeyedStoreV2<EngagementStateV3>();
+    backend.observe = jest.fn().mockRejectedValue(new Error('unavailable'));
+    const workspaceDir = '/ws/offline';
+    const onUnavailable = jest.fn();
+    const result = await prepareProactiveHeartbeatContribution({ workspaceDir }, {
+      workspaceDir, store: new EngagementStateStore(backend), onUnavailable,
+      pluginConfig: { proactiveGreeting: { enabled: true } },
+    });
+    expect(result?.prependContext).toContain('state_unavailable');
+    expect(result?.prependContext).toContain('NO_REPLY');
+    expect(onUnavailable).toHaveBeenCalledTimes(1);
+  });
+
   it('deduplicates repeated inbound messageId and auto-expires stale pending sends (TC-11.5)', async () => {
     const store = new EngagementStateStore(createInMemoryKeyedStoreV2<EngagementStateV3>());
     const pluginConfig = { proactiveGreeting: { enabled: true, pendingSendTimeoutMinutes: 20, userTimezone: 'Asia/Shanghai' } };
@@ -111,17 +177,43 @@ describe('engagement_hooks v3 — typed hooks & no HEARTBEAT.md (TC-11.3 ~ TC-11
     expect((await store.load(ws)).last_error?.code).toBe('pending_send_timeout');
   });
 
+  it('leaves unrelated deliveries untouched and rechecks the active reservation before committing', async () => {
+    const backend = createInMemoryKeyedStoreV2<EngagementStateV3>();
+    const store = new EngagementStateStore(backend);
+    const workspaceDir = '/ws/correlation';
+    const deps = { store, workspaceDir, now: () => new Date('2026-12-25T10:01:00Z') };
+    const before = await store.update(workspaceDir, 'UTC', state => ({
+      ...state, pending_proactive_send: true, pending_proactive_send_started_at: '2026-12-25T10:00:00Z',
+      pending_proactive_session_key: 'hb', pending_proactive_run_id: 'run',
+      pending_proactive_channel_id: 'channel', pending_proactive_account_id: 'account',
+      pending_proactive_target: 'ann',
+    }));
+    const ctx = { channelId: 'channel', accountId: 'account', sessionKey: 'hb' };
+    const event = { to: 'ann', success: true, runId: 'run', sessionKey: 'hb' };
+    for (const changed of [{ accountId: 'other' }, { channelId: 'other' }, { sessionKey: 'other' }]) {
+      expect(await handleTypedMessageSent(event, { ...ctx, ...changed }, deps)).toBeNull();
+    }
+    expect(await handleTypedMessageSent({ ...event, to: 'bob' }, ctx, deps)).toBeNull();
+    expect(await store.load(workspaceDir)).toEqual(before);
+    await store.update(workspaceDir, 'UTC', state => ({ ...state, pending_proactive_run_id: 'newer' }));
+    jest.spyOn(store, 'load').mockResolvedValueOnce(before);
+    await handleTypedMessageSent(event, ctx, deps);
+    expect(await store.load(workspaceDir)).toMatchObject({
+      pending_proactive_run_id: 'newer', pending_proactive_send: true, unanswered_proactive_count: 0,
+    });
+  });
+
   it('handles denied heartbeat, mismatched message_sent correlation, and failed outbound delivery', async () => {
     const store = new EngagementStateStore(createInMemoryKeyedStoreV2<EngagementStateV3>());
     const pluginConfig = { proactiveGreeting: { enabled: true, userTimezone: 'Asia/Shanghai' } };
     const ws = '/ws/proactive-fail-paths';
 
-    // Denied heartbeat (no prior user message) returns HEARTBEAT_OK and leaves pending false
+    // Denied heartbeat (no prior user message) returns NO_REPLY and leaves pending false
     const denied = await prepareProactiveHeartbeatContribution(
       { workspaceDir: ws, sessionKey: 'hb-0', runId: 'run-0', channelId: 'telegram', chatId: 'user-a' },
       { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T07:00:00Z') },
     );
-    expect(denied?.prependContext).toContain('HEARTBEAT_OK');
+    expect(denied?.prependContext).toContain('NO_REPLY');
     expect((await store.load(ws)).pending_proactive_send).toBe(false);
 
     // Seed inbound user message and trigger allowed heartbeat
@@ -158,7 +250,11 @@ describe('engagement_hooks v3 — typed hooks & no HEARTBEAT.md (TC-11.3 ~ TC-11
       { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T08:02:00Z') },
     );
     const afterFail = await store.load(ws);
-    expect(afterFail.pending_proactive_send).toBe(false);
+    expect(afterFail).toMatchObject({
+      pending_proactive_send: false, pending_proactive_send_started_at: null, pending_proactive_session_key: null,
+      pending_proactive_run_id: null, pending_proactive_account_id: null, pending_proactive_channel_id: null,
+      pending_proactive_target: null,
+    });
     expect(afterFail.unanswered_proactive_count).toBe(0);
     expect(afterFail.last_error?.code).toBe('proactive_send_failed');
   });

@@ -1,3 +1,22 @@
+export function extractMessageText(msg: unknown): string {
+  if (!msg) return '';
+  if (typeof msg === 'string') return msg.trim();
+  if (typeof msg !== 'object') return '';
+  const rec = msg as Record<string, unknown>;
+  if (typeof rec.text === 'string') return rec.text.trim();
+  if (typeof rec.content === 'string') return rec.content.trim();
+  if (Array.isArray(rec.content)) {
+    return rec.content.map(extractMessageText).filter(Boolean).join('\n').trim();
+  }
+  return '';
+}
+
+export function messageRole(msg: unknown): string {
+  if (!msg || typeof msg !== 'object') return '';
+  const role = (msg as { role?: unknown }).role;
+  return typeof role === 'string' ? role : '';
+}
+
 export interface ConversationStickinessContext {
   is_recently_active: boolean;
   minutes_since_last_turn: number | null;

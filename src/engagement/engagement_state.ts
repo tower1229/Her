@@ -1,55 +1,17 @@
-import * as crypto from 'crypto';
-import { KeyedStoreV2Like } from '../storage/keyed_store_adapter';
+import * as crypto from 'node:crypto';
+import { readBoolean, readNonBlankString, readPositiveInteger } from '../lib/config-values';
+import { timelinePartitionId, type KeyedStoreV2Like } from '../storage/keyed_store_adapter';
+import { migrateLegacyEngagement } from './legacy_migration';
+import {
+  checkEngagementState, createDefaultEngagementState, ENGAGEMENT_SCHEMA_VERSION, type EngagementStateV3,
+} from './engagement_contract';
+export {
+  createDefaultEngagementState, ENGAGEMENT_SCHEMA_VERSION,
+  type EngagementDecisionSummary, type EngagementErrorSummary, type EngagementStateV3,
+} from './engagement_contract';
 
 export const ENGAGEMENT_STATE_NAMESPACE = 'timeline-engagement-v3';
-export const ENGAGEMENT_SCHEMA_VERSION = '3.0';
 const MAX_RECENT_DEDUPE_KEYS = 64;
-
-export interface EngagementDecisionSummary {
-  ts: string;
-  ok: boolean;
-  reason_code: string;
-  idle_hours: number;
-  local_time: string;
-  rule_snapshot: Record<string, unknown>;
-}
-
-export interface EngagementErrorSummary {
-  ts: string;
-  code: string;
-  message: string;
-}
-
-export interface EngagementStateV3 {
-  schema_version: '3.0';
-  state_revision: number;
-  user_timezone: string;
-  last_user_message_at: string | null;
-  last_proactive_checkin_at: string | null;
-  last_outbound_reason: string | null;
-  last_successful_proactive_message_id: string | null;
-  last_inbound_dedupe_key: string | null;
-  last_outbound_dedupe_key: string | null;
-  recent_inbound_dedupe_keys: string[];
-  recent_outbound_dedupe_keys: string[];
-  last_proactive_decision_token: string | null;
-  pending_proactive_send: boolean;
-  pending_proactive_send_started_at: string | null;
-  pending_proactive_session_key: string | null;
-  pending_proactive_run_id: string | null;
-  pending_proactive_channel_id: string | null;
-  pending_proactive_account_id: string | null;
-  pending_proactive_target: string | null;
-  proactive_greeting_enabled: boolean;
-  idle_threshold_hours: number;
-  proactive_opt_out: boolean;
-  unanswered_proactive_count: number;
-  last_heartbeat_checked_at: string | null;
-  last_decision: EngagementDecisionSummary | null;
-  last_error: EngagementErrorSummary | null;
-  primary_contact_fingerprint: string | null;
-  contact_scope_status: 'unknown' | 'single' | 'conflict';
-}
 
 export interface ResolvedActiveHours {
   start: string;
@@ -69,79 +31,32 @@ export interface ResolvedProactiveGreetingConfig {
   activeHours: ResolvedActiveHours;
 }
 
-function readString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
-}
-
-function readBool(value: unknown, fallback: boolean): boolean {
-  return typeof value === 'boolean' ? value : fallback;
-}
-
-function readInt(value: unknown, fallback: number): number {
-  return Number.isInteger(value) && Number(value) > 0 ? Number(value) : fallback;
-}
-
 export function resolveProactiveGreetingConfig(
   pluginConfig?: Record<string, unknown>,
   hostConfig?: unknown,
 ): ResolvedProactiveGreetingConfig {
   const pg = (pluginConfig?.proactiveGreeting as Record<string, unknown> | undefined) || {};
   const defaults = ((hostConfig as { agents?: { defaults?: Record<string, unknown> } } | undefined)?.agents?.defaults) || {};
-  const hbActive = ((defaults.heartbeat as { activeHours?: Record<string, unknown> } | undefined)?.activeHours) || {};
 
-  const userTimezone =
-    readString(pg.userTimezone)
-    || readString(defaults.userTimezone)
+  const preferred = readNonBlankString(pg.userTimezone) || readNonBlankString(defaults.userTimezone);
+  const userTimezone = preferred
     || Intl.DateTimeFormat().resolvedOptions().timeZone
     || 'UTC';
 
   return {
-    enabled: readBool(pg.enabled, false),
-    idleThresholdHours: readInt(pg.idleThresholdHours, 7),
-    minHoursBetweenCheckins: readInt(pg.minHoursBetweenCheckins, 24),
-    unansweredPenaltyThreshold: readInt(pg.unansweredPenaltyThreshold, 2),
-    unansweredPenaltyIdleHours: readInt(pg.unansweredPenaltyIdleHours, 72),
-    pendingSendTimeoutMinutes: readInt(pg.pendingSendTimeoutMinutes, 20),
-    singleUserGuard: readBool(pg.singleUserGuard, true),
+    enabled: readBoolean(pg.enabled, false),
+    idleThresholdHours: readPositiveInteger(pg.idleThresholdHours, 7),
+    minHoursBetweenCheckins: readPositiveInteger(pg.minHoursBetweenCheckins, 24),
+    unansweredPenaltyThreshold: readPositiveInteger(pg.unansweredPenaltyThreshold, 2),
+    unansweredPenaltyIdleHours: readPositiveInteger(pg.unansweredPenaltyIdleHours, 72),
+    pendingSendTimeoutMinutes: readPositiveInteger(pg.pendingSendTimeoutMinutes, 20),
+    singleUserGuard: readBoolean(pg.singleUserGuard, true),
     userTimezone,
     activeHours: {
-      start: readString(pg.activeHoursStart) || readString(hbActive.start) || '09:00',
-      end: readString(pg.activeHoursEnd) || readString(hbActive.end) || '21:30',
-      timezone: readString(hbActive.timezone) || userTimezone,
+      start: readNonBlankString(pg.activeHoursStart) || '09:00',
+      end: readNonBlankString(pg.activeHoursEnd) || '21:30',
+      timezone: preferred || 'user',
     },
-  };
-}
-
-export function createDefaultEngagementState(userTimezone?: string): EngagementStateV3 {
-  return {
-    schema_version: ENGAGEMENT_SCHEMA_VERSION,
-    state_revision: 0,
-    user_timezone: userTimezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-    last_user_message_at: null,
-    last_proactive_checkin_at: null,
-    last_outbound_reason: null,
-    last_successful_proactive_message_id: null,
-    last_inbound_dedupe_key: null,
-    last_outbound_dedupe_key: null,
-    recent_inbound_dedupe_keys: [],
-    recent_outbound_dedupe_keys: [],
-    last_proactive_decision_token: null,
-    pending_proactive_send: false,
-    pending_proactive_send_started_at: null,
-    pending_proactive_session_key: null,
-    pending_proactive_run_id: null,
-    pending_proactive_channel_id: null,
-    pending_proactive_account_id: null,
-    pending_proactive_target: null,
-    proactive_greeting_enabled: false,
-    idle_threshold_hours: 7,
-    proactive_opt_out: false,
-    unanswered_proactive_count: 0,
-    last_heartbeat_checked_at: null,
-    last_decision: null,
-    last_error: null,
-    primary_contact_fingerprint: null,
-    contact_scope_status: 'unknown',
   };
 }
 
@@ -174,18 +89,54 @@ export function withLastError(
   };
 }
 
-export function makeEngagementStateKey(workspaceDir: string): string {
+function previousStateKey(workspaceDir: string): string {
   const hash = crypto.createHash('sha256').update(workspaceDir || 'default').digest('hex').slice(0, 16);
   return `engagement:${hash}`;
 }
 
+export function makeEngagementStateKey(workspaceDir: string, agentId = 'main'): string {
+  return 'engagement:' + timelinePartitionId(agentId, workspaceDir);
+}
+
 export class EngagementStateStore {
-  constructor(private readonly store: KeyedStoreV2Like<EngagementStateV3>) {}
+  constructor(
+    private readonly store: KeyedStoreV2Like<EngagementStateV3>,
+    private readonly agentId = 'main',
+    private readonly legacyRoot?: string,
+  ) {}
+
+  private migrated(state?: EngagementStateV3): state is EngagementStateV3 & { legacy_migration: 'imported' | 'fresh' } {
+    return state?.legacy_migration === 'imported' ||
+      (state?.legacy_migration === 'fresh' && this.legacyRoot === undefined);
+  }
 
   async load(workspaceDir: string, userTimezone?: string): Promise<EngagementStateV3> {
-    const key = makeEngagementStateKey(workspaceDir);
-    const existing = await this.store.lookup(key);
-    return existing ? { ...createDefaultEngagementState(userTimezone), ...existing } : createDefaultEngagementState(userTimezone);
+    const existing = await this.store.lookup(makeEngagementStateKey(workspaceDir, this.agentId));
+    checkEngagementState(existing);
+    if (this.migrated(existing)) return existing;
+    return this.update(workspaceDir, userTimezone ?? createDefaultEngagementState().user_timezone, current => current);
+  }
+
+  private async initialState(
+    workspaceDir: string, timezone: string, existing?: EngagementStateV3,
+  ): Promise<EngagementStateV3> {
+    checkEngagementState(existing);
+    if (this.migrated(existing)) return existing;
+    const base = { ...createDefaultEngagementState(timezone), ...existing };
+    if (!existing) {
+      // The preview build keyed consent only by workspace. Carry over its
+      // restrictions, never its pending target, session or conversation.
+      const previous = await this.store.lookup(previousStateKey(workspaceDir));
+      checkEngagementState(previous);
+      if (previous) {
+        base.proactive_opt_out = previous.proactive_opt_out;
+        base.contact_scope_status = previous.contact_scope_status;
+        base.primary_contact_fingerprint = previous.primary_contact_fingerprint;
+        base.last_proactive_checkin_at = previous.last_proactive_checkin_at;
+        base.unanswered_proactive_count = previous.unanswered_proactive_count;
+      }
+    }
+    return migrateLegacyEngagement(base, workspaceDir, this.legacyRoot);
   }
 
   /**
@@ -198,39 +149,24 @@ export class EngagementStateStore {
     mutator: (current: EngagementStateV3) => EngagementStateV3,
     maxRetries = 8,
   ): Promise<EngagementStateV3> {
-    const key = makeEngagementStateKey(workspaceDir);
-
-    if (typeof this.store.observe === 'function' && typeof this.store.compareAndApply === 'function') {
-      for (let attempt = 0; attempt < maxRetries; attempt += 1) {
-        const obs = await this.store.observe(key);
-        const base = obs.value
-          ? { ...createDefaultEngagementState(userTimezone), ...obs.value }
-          : createDefaultEngagementState(userTimezone);
-        const mutated = mutator(base);
-        const next: EngagementStateV3 = {
-          ...mutated,
-          schema_version: ENGAGEMENT_SCHEMA_VERSION,
-          state_revision: base.state_revision + 1,
-        };
-        const applied = await this.store.compareAndApply(key, obs.comparison, {
-          operation: 'update',
-          action: 'set',
-          value: next,
-        });
-        if (applied.status === 'applied' || applied.status === 'unchanged') {
-          return next;
-        }
-      }
-      throw new Error('EngagementStateStore CAS conflict persisted after retries');
+    const key = makeEngagementStateKey(workspaceDir, this.agentId);
+    if (!this.store.observe || !this.store.compareAndApply) {
+      throw new Error('Engagement state requires atomic compareAndApply');
     }
-
-    const base = await this.load(workspaceDir, userTimezone);
-    const next: EngagementStateV3 = {
-      ...mutator(base),
-      schema_version: ENGAGEMENT_SCHEMA_VERSION,
-      state_revision: base.state_revision + 1,
-    };
-    await this.store.register(key, next);
-    return next;
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+      const obs = await this.store.observe(key);
+      const base = await this.initialState(workspaceDir, userTimezone, obs.value);
+      const next: EngagementStateV3 = {
+        ...mutator(base),
+        schema_version: ENGAGEMENT_SCHEMA_VERSION,
+        state_revision: base.state_revision + 1,
+      };
+      checkEngagementState(next);
+      const applied = await this.store.compareAndApply(key, obs.comparison, {
+        operation: 'update', action: 'set', value: next,
+      });
+      if (applied.status !== 'conflict') return next;
+    }
+    throw new Error('EngagementStateStore CAS conflict persisted after retries');
   }
 }

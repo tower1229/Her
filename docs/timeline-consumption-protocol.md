@@ -9,8 +9,13 @@
 `timeline_resolve` 在成功返回且存在 `result` 时，稳定消费入口为 `result.consumption`（下游**不要**依赖 `episodes[0]`、`trace` 或 `notes`）。
 
 ### 1.1 零 LLM 快路径与增强视觉锚点
+
+下游需要保证零调用时，使用 `timeline_resolve({ mode: "read_only_fast" })`。该模式允许省略 `query`，优先读取瞬时场景，再读取宏观场景。空窗返回 `empty_window`，不会触发人设抽取或生成。默认模式的当前态查询只有命中瞬时场景时保证零调用。结构化 `timeline_transition` 同时传入非空 `location` 与 `action` 也保证零调用。只填一项、类型错误或字段为空时，即便同时提供 `directive` 也会拒绝，避免触发额外的模型调用或写入。
+
+`timeline_resolve` 只接受 `allow_generate`、`read_only` 和 `read_only_fast`。非法输入返回 `INVALID_INPUT`。依赖不可用时可能返回 `empty_window`，开启 `trace` 可查看 `INTERNAL_DEGRADED`。写入计数分别记录尝试与确认，调用方只应把确认成功的事件视为已新增。
+
 - 当 `Stella-Selfie` 针对 Sparse 自拍请求调用 `timeline_resolve({ query: "现在" })` 或 `mode: "read_only_fast"`，且存在未过期的活跃瞬时事件时：
-  - **0 次 LLM 调用**，毫秒级从 `openKeyedStoreV2` 返回完整 `result.consumption`。
+  - **0 次 LLM 调用**，从 `openKeyedStoreV2` 返回完整 `result.consumption`。
 - v3.0 在 `TimelineEventV3` 中**原生持久化**了视觉字段（包括聊天结束后 `agent_end` 异步沉淀的细节），不再仅靠临时正则推导：
   - `consumption.selfie_ready`：`location`（含城市锚点）、`activity`、`emotion`、`appearance`、`time_of_day`、`summary`
   - `consumption.scene`：除基础字段外，稳定提供 `city`、`calendar_date`、`local_timestamp`、`timezone`、`activity_mode`、`continuity_relation`、`environment_mood`、`social_context`、`appearance_change_expected`、`appearance_change_reason`、`location_props`、`lighting_hint`、`framing_hint`、`estimated_duration_minutes`、`event_id`、`parent_event_tag`、`parent_event_phase`、`parent_event_progress`
@@ -35,7 +40,7 @@
 ## 2. 面向 `Zhuang-Yan` 的双向联动协议
 
 ### 2.1 正向（Zhuang-Yan → Her）
-- **Tier 1（优先）**：Her 零 LLM 解析 `Zhuang-Yan v2.0` 原子导出的 `persona/PERSONA_PROFILE.md` → `PersonaContractV1`（含 `revision`、`home_city`、`occupation_style`、`world_rhythm_constraints`、外观/场景/亲密偏好等扩展字段），按文件 `(mtimeMs, size)` 内存缓存，文件更新后下轮自动感知刷新。
+- **Tier 1（优先）**：Her 零 LLM 解析 `Zhuang-Yan v2.0` 原子导出的 `persona/PERSONA_PROFILE.md` → `PersonaContractV1`（含 `home_city`、`occupation_style`、`world_rhythm_constraints`、外观/场景/亲密偏好等扩展字段），按文件 `(ino, mtimeNs, ctimeNs, size)` 内存缓存，文件更新后下轮刷新。托管资料损坏时使用默认值，不会因此发送旧版资料给模型。
 - **建档冷启动（`after_tool_call` / `persona_lifecycle_v2`）**：Her 监听 `persona_commit_initialization` 与 `persona_rebuild_managed_profile`，收到 `lifecycle_event` 后清除本地 profile 缓存，`rebuilt` 时截断旧活跃事件，并零 LLM 按角色 `home_timezone`、`base_environment` 与 `default_home_style` 写入首条初始活跃时间线事件。
 - **Tier 2（老工作区兜底）**：缺失 `PERSONA_PROFILE.md` 时降级读取 `SOUL.md` / `MEMORY.md` / `IDENTITY.md`，通过 `api.runtime.llm.complete` 抽取并缓存到 `openKeyedStoreV2`（`timeline-persona-cache-v3`）。
 

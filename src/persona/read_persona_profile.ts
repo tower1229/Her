@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { ParsedPersonaProfile, PersonaStructuredSection, PersonaStructuredValue } from './persona_source_types';
 
-const PROFILE_RELATIVE_PATH = path.join('persona', 'PERSONA_PROFILE.md');
+export const PROFILE_RELATIVE_PATH = path.join('persona', 'PERSONA_PROFILE.md');
 
 type SupportedSectionName =
   | 'meta'
@@ -34,7 +34,8 @@ function readTextFile(filePath: string): string {
 }
 
 function normalizeSectionHeading(raw: string): SupportedSectionName | undefined {
-  return SECTION_NAME_MAP[raw.trim().toLowerCase()];
+  const name = raw.trim().toLowerCase();
+  return Object.hasOwn(SECTION_NAME_MAP, name) ? SECTION_NAME_MAP[name] : undefined;
 }
 
 function normalizeEntryKey(raw: string): string {
@@ -43,57 +44,8 @@ function normalizeEntryKey(raw: string): string {
 
 function parseInlineValue(raw: string): PersonaStructuredValue {
   const trimmed = raw.trim();
-  const arrayMatch = trimmed.match(/^\[(.*)\]$/);
-  if (!arrayMatch) return trimmed;
-  return arrayMatch[1]
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-}
-
-function parseYamlScalar(raw: string): PersonaStructuredValue {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  if (trimmed === '[]') return [];
-  return parseInlineValue(trimmed);
-}
-
-function parseYamlBlock(sectionName: SupportedSectionName, yamlText: string, warnings: string[]): PersonaStructuredSection {
-  const entries: PersonaStructuredSection = {};
-  const lines = yamlText.split(/\r?\n/);
-  let currentListKey: string | null = null;
-
-  for (const rawLine of lines) {
-    const line = rawLine.replace(/\t/g, '  ');
-    if (!line.trim()) continue;
-
-    const listMatch = line.match(/^\s{2,}-\s+(.+)$/);
-    if (listMatch && currentListKey) {
-      const current = Array.isArray(entries[currentListKey]) ? entries[currentListKey] as string[] : [];
-      current.push(listMatch[1].trim());
-      entries[currentListKey] = current;
-      continue;
-    }
-
-    const scalarMatch = line.match(/^([A-Za-z0-9_ -]+):\s*(.*)$/);
-    if (!scalarMatch) {
-      warnings.push(`Ignored malformed YAML line in section "${sectionName}": ${line.trim()}`);
-      currentListKey = null;
-      continue;
-    }
-
-    const key = normalizeEntryKey(scalarMatch[1]);
-    const rawValue = scalarMatch[2];
-    if (!rawValue.trim()) {
-      entries[key] = [];
-      currentListKey = key;
-      continue;
-    }
-    entries[key] = parseYamlScalar(rawValue);
-    currentListKey = null;
-  }
-
-  return entries;
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return trimmed;
+  return trimmed.slice(1, -1).split(',').map(item => item.trim()).filter(Boolean);
 }
 
 function parseStructuredSection(
@@ -101,61 +53,48 @@ function parseStructuredSection(
   lines: string[],
   warnings: string[],
 ): PersonaStructuredSection {
-  const entries: PersonaStructuredSection = {};
-  let pendingListKey: string | null = null;
-  let activeFenceLines: string[] | null = null;
+  const entries: PersonaStructuredSection = Object.create(null);
+  let yaml: PersonaStructuredSection | undefined;
+  let list: string[] | undefined;
 
-  for (const line of lines) {
-    if (/^```/.test(line.trim())) {
-      if (activeFenceLines) {
-        const parsedBlock = parseYamlBlock(sectionName, activeFenceLines.join('\n'), warnings);
-        Object.assign(entries, parsedBlock);
-        activeFenceLines = null;
-      } else {
-        activeFenceLines = [];
-      }
-      pendingListKey = null;
-      continue;
-    }
-    if (activeFenceLines) {
-      activeFenceLines.push(line);
-      continue;
-    }
-
+  for (const rawLine of lines) {
+    const line = yaml ? rawLine.replace(/\t/g, '  ') : rawLine;
     if (!line.trim()) continue;
-
-    const nestedListMatch = line.match(/^\s{2,}-\s+(.+)$/);
-    if (pendingListKey && nestedListMatch) {
-      const existing = entries[pendingListKey];
-      const current = Array.isArray(existing) ? existing : [];
-      current.push(nestedListMatch[1].trim());
-      entries[pendingListKey] = current;
+    if (line.trim().startsWith('```')) {
+      if (yaml) {
+        Object.assign(entries, yaml);
+        yaml = undefined;
+      } else {
+        yaml = Object.create(null);
+      }
+      list = undefined;
       continue;
     }
-    if (nestedListMatch) {
-      warnings.push(`Ignored malformed line in section "${sectionName}": ${line.trim()}`);
-      continue;
-    }
-
-    const bulletMatch = line.match(/^- ([^:]+):\s*(.*)$/);
-    if (!bulletMatch) {
-      warnings.push(`Ignored malformed line in section "${sectionName}": ${line.trim()}`);
-      pendingListKey = null;
+    const nested = line.match(/^\s{2,}-\s+(.+)$/)?.[1];
+    if (nested && list) {
+      list.push(nested.trim());
       continue;
     }
 
-    const key = normalizeEntryKey(bulletMatch[1]);
-    const rawValue = bulletMatch[2];
-    if (!rawValue.trim()) {
-      entries[key] = [];
-      pendingListKey = key;
+    list = undefined;
+    const match = yaml ? line.match(/^([A-Za-z0-9_ -]+):\s*(.*)$/) : line.match(/^- ([^:]+):\s*(.*)$/);
+    const key = normalizeEntryKey(match?.[1] ?? '');
+    if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      const kind = yaml ? 'YAML line' : 'line';
+      warnings.push(`Ignored malformed ${kind} in section "${sectionName}": ${line.trim()}`);
       continue;
     }
-
-    entries[key] = parseInlineValue(rawValue);
-    pendingListKey = null;
+    const target = yaml ?? entries;
+    const value = match?.[2]?.trim();
+    if (value) {
+      target[key] = parseInlineValue(value);
+    } else {
+      list = [];
+      target[key] = list;
+    }
   }
 
+  if (yaml) warnings.push(`Ignored unclosed YAML block in section "${sectionName}".`);
   return entries;
 }
 
@@ -183,10 +122,10 @@ export function parsePersonaProfileMarkdown(rawText: string): ParsedPersonaProfi
   }
 
   for (const line of lines) {
-    const sectionMatch = line.match(/^##\s+(.+)$/);
+    const sectionMatch = line.match(/^##\s+(.+)$/)?.[1];
     if (sectionMatch) {
       flushCurrentSection();
-      currentSection = normalizeSectionHeading(sectionMatch[1]);
+      currentSection = normalizeSectionHeading(sectionMatch);
       buffer = [];
       continue;
     }
@@ -206,14 +145,5 @@ export function parsePersonaProfileMarkdown(rawText: string): ParsedPersonaProfi
 
 export function readPersonaProfile(workspaceDir: string): ParsedPersonaProfile {
   const filePath = path.join(workspaceDir, PROFILE_RELATIVE_PATH);
-  const rawText = readTextFile(filePath);
-  if (!rawText.trim()) {
-    return {
-      found: false,
-      raw_text: '',
-      sections: {},
-      parse_warnings: [],
-    };
-  }
-  return parsePersonaProfileMarkdown(rawText);
+  return parsePersonaProfileMarkdown(readTextFile(filePath));
 }

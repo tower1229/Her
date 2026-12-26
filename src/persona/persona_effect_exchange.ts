@@ -1,5 +1,7 @@
-import * as crypto from 'crypto';
-import * as path from 'path';
+import * as crypto from 'node:crypto';
+import * as path from 'node:path';
+import { ALLOWED_RHYTHM_ACTIVITY_KEY_SET, isValidRhythmWindowValue, type RhythmWindowPatchValue } from './rhythm_windows';
+export { ALLOWED_RHYTHM_ACTIVITY_KEYS, type RhythmWindowPatchValue, type RhythmWindowRange } from './rhythm_windows';
 
 /**
  * Canonical Persona Effect emission contract for Zhuang-Yan v2.0+ (`persona-plugin`).
@@ -22,62 +24,7 @@ export const ALLOWED_PERSONA_PATCH_TYPES = [
   'durable_habit_change',
 ] as const;
 
-export const ALLOWED_RHYTHM_ACTIVITY_KEYS = [
-  'sleep',
-  'breakfast',
-  'lunch',
-  'dinner',
-  'work_or_study',
-  'exercise',
-  'errands',
-  'nightlife',
-] as const;
-
-const ALLOWED_RHYTHM_ACTIVITY_KEY_SET = new Set<string>(ALLOWED_RHYTHM_ACTIVITY_KEYS);
-const LOCAL_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
-
-function isValidRhythmRange(value: unknown): value is RhythmWindowRange {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const rec = value as Record<string, unknown>;
-  const keys = Object.keys(rec);
-  if (keys.length !== 2 || !Object.prototype.hasOwnProperty.call(rec, 'start') || !Object.prototype.hasOwnProperty.call(rec, 'end')) {
-    return false;
-  }
-  return (
-    typeof rec.start === 'string'
-    && typeof rec.end === 'string'
-    && LOCAL_TIME_RE.test(rec.start)
-    && LOCAL_TIME_RE.test(rec.end)
-    && rec.start !== rec.end
-  );
-}
-
-function isValidRhythmWindowValue(value: unknown): value is RhythmWindowPatchValue {
-  if (isValidRhythmRange(value)) return true;
-  if (Array.isArray(value)) {
-    return value.length >= 1 && value.length <= 3 && value.every(isValidRhythmRange);
-  }
-  if (value && typeof value === 'object' && !Array.isArray(value)) {
-    const rec = value as Record<string, unknown>;
-    const keys = Object.keys(rec);
-    if (keys.length === 1 && keys[0] === 'ranges' && Array.isArray(rec.ranges)) {
-      return rec.ranges.length >= 1 && rec.ranges.length <= 3 && rec.ranges.every(isValidRhythmRange);
-    }
-  }
-  return false;
-}
-
 export type PersonaPatchType = (typeof ALLOWED_PERSONA_PATCH_TYPES)[number];
-
-export interface RhythmWindowRange {
-  start: string;
-  end: string;
-}
-
-export type RhythmWindowPatchValue =
-  | RhythmWindowRange
-  | RhythmWindowRange[]
-  | { ranges: RhythmWindowRange[] };
 
 export type PersonaPatchV1 =
   | {
@@ -134,16 +81,17 @@ function cleanString(value: unknown): string | undefined {
 
 function cleanStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of value) {
-    if (typeof item !== 'string') continue;
-    const trimmed = item.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    out.push(trimmed);
+  const entries = value.map(cleanString).filter(entry => entry !== undefined);
+  return entries.length ? [...new Set(entries)] : undefined;
+}
+
+// Only fields explicitly picked for the selected domain can reach the effect.
+// Omit missing values from the envelope as well as from its canonical digest.
+function nonEmptyPatch<T extends PersonaPatchV1>(patch: T): PersonaPatchV1 | null {
+  for (const key in patch) {
+    if (patch[key] === undefined) delete patch[key];
   }
-  return out.length > 0 ? out : undefined;
+  return Object.keys(patch).length > 1 ? patch : null;
 }
 
 function stableJson(value: unknown): string {
@@ -165,115 +113,56 @@ export function normalizePersonaPatchV1(value: unknown): PersonaPatchV1 | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
 
-  if (raw.type === 'relocation') {
-    const city = cleanString(raw.city);
-    if (!city) return null;
-    const country = cleanString(raw.country);
-    const timezone = cleanString(raw.timezone);
-    return {
-      type: 'relocation',
-      city,
-      ...(country ? { country } : {}),
-      ...(timezone ? { timezone } : {}),
-    };
-  }
-
-  if (raw.type === 'career_change') {
-    const occupationStyle = cleanString(raw.occupation_style);
-    if (!occupationStyle) return null;
-    return {
-      type: 'career_change',
-      occupation_style: occupationStyle,
-    };
-  }
-
-  if (raw.type === 'durable_rhythm_change') {
-    if (!raw.windows || typeof raw.windows !== 'object' || Array.isArray(raw.windows)) return null;
-    const entries = Object.entries(raw.windows as Record<string, unknown>);
-    if (entries.length === 0) return null;
-    const normalizedWindows: Record<string, RhythmWindowPatchValue> = {};
-    for (const [key, val] of entries) {
-      if (!ALLOWED_RHYTHM_ACTIVITY_KEY_SET.has(key)) return null;
-      if (!isValidRhythmWindowValue(val)) return null;
-      normalizedWindows[key] = val;
+  switch (raw.type) {
+    case 'relocation': {
+      const city = cleanString(raw.city);
+      return city ? nonEmptyPatch({
+        type: raw.type, city, country: cleanString(raw.country), timezone: cleanString(raw.timezone),
+      }) : null;
     }
-    return {
-      type: 'durable_rhythm_change',
-      windows: normalizedWindows,
-    };
-  }
-
-  if (raw.type === 'appearance_style_shift') {
-    const default_home_style = cleanString(raw.default_home_style);
-    const default_outing_style = cleanString(raw.default_outing_style);
-    const default_exercise_style = cleanString(raw.default_exercise_style);
-    const aesthetic_bias = cleanString(raw.aesthetic_bias);
-    const style_constraints_add = cleanStringArray(raw.style_constraints_add);
-    const style_constraints_remove = cleanStringArray(raw.style_constraints_remove);
-    if (
-      !default_home_style
-      && !default_outing_style
-      && !default_exercise_style
-      && !aesthetic_bias
-      && !style_constraints_add
-      && !style_constraints_remove
-    ) {
+    case 'career_change': {
+      const occupation = cleanString(raw.occupation_style);
+      return occupation ? { type: raw.type, occupation_style: occupation } : null;
+    }
+    case 'durable_rhythm_change': {
+      if (!raw.windows || typeof raw.windows !== 'object' || Array.isArray(raw.windows)) return null;
+      const windows: Record<string, RhythmWindowPatchValue> = {};
+      for (const [key, value] of Object.entries(raw.windows)) {
+        if (!ALLOWED_RHYTHM_ACTIVITY_KEY_SET.has(key) || !isValidRhythmWindowValue(value)) return null;
+        windows[key] = value;
+      }
+      return Object.keys(windows).length ? { type: raw.type, windows } : null;
+    }
+    case 'appearance_style_shift':
+      return nonEmptyPatch({
+        type: raw.type,
+        default_home_style: cleanString(raw.default_home_style),
+        default_outing_style: cleanString(raw.default_outing_style),
+        default_exercise_style: cleanString(raw.default_exercise_style),
+        aesthetic_bias: cleanString(raw.aesthetic_bias),
+        style_constraints_add: cleanStringArray(raw.style_constraints_add),
+        style_constraints_remove: cleanStringArray(raw.style_constraints_remove),
+      });
+    case 'living_environment_change':
+      return nonEmptyPatch({
+        type: raw.type,
+        base_environment: cleanString(raw.base_environment),
+        common_zones_add: cleanStringArray(raw.common_zones_add),
+        common_zones_remove: cleanStringArray(raw.common_zones_remove),
+        plausible_locations_add: cleanStringArray(raw.plausible_locations_add),
+      });
+    case 'durable_habit_change':
+      return nonEmptyPatch({
+        type: raw.type,
+        long_term_habits_add: cleanStringArray(raw.long_term_habits_add),
+        long_term_habits_remove: cleanStringArray(raw.long_term_habits_remove),
+        durable_commitments_add: cleanStringArray(raw.durable_commitments_add),
+        important_non_temporal_facts_add: cleanStringArray(raw.important_non_temporal_facts_add),
+        plausible_activities_add: cleanStringArray(raw.plausible_activities_add),
+      });
+    default:
       return null;
-    }
-    return {
-      type: 'appearance_style_shift',
-      ...(default_home_style ? { default_home_style } : {}),
-      ...(default_outing_style ? { default_outing_style } : {}),
-      ...(default_exercise_style ? { default_exercise_style } : {}),
-      ...(aesthetic_bias ? { aesthetic_bias } : {}),
-      ...(style_constraints_add ? { style_constraints_add } : {}),
-      ...(style_constraints_remove ? { style_constraints_remove } : {}),
-    };
   }
-
-  if (raw.type === 'living_environment_change') {
-    const base_environment = cleanString(raw.base_environment);
-    const common_zones_add = cleanStringArray(raw.common_zones_add);
-    const common_zones_remove = cleanStringArray(raw.common_zones_remove);
-    const plausible_locations_add = cleanStringArray(raw.plausible_locations_add);
-    if (!base_environment && !common_zones_add && !common_zones_remove && !plausible_locations_add) {
-      return null;
-    }
-    return {
-      type: 'living_environment_change',
-      ...(base_environment ? { base_environment } : {}),
-      ...(common_zones_add ? { common_zones_add } : {}),
-      ...(common_zones_remove ? { common_zones_remove } : {}),
-      ...(plausible_locations_add ? { plausible_locations_add } : {}),
-    };
-  }
-
-  if (raw.type === 'durable_habit_change') {
-    const long_term_habits_add = cleanStringArray(raw.long_term_habits_add);
-    const long_term_habits_remove = cleanStringArray(raw.long_term_habits_remove);
-    const durable_commitments_add = cleanStringArray(raw.durable_commitments_add);
-    const important_non_temporal_facts_add = cleanStringArray(raw.important_non_temporal_facts_add);
-    const plausible_activities_add = cleanStringArray(raw.plausible_activities_add);
-    if (
-      !long_term_habits_add
-      && !long_term_habits_remove
-      && !durable_commitments_add
-      && !important_non_temporal_facts_add
-      && !plausible_activities_add
-    ) {
-      return null;
-    }
-    return {
-      type: 'durable_habit_change',
-      ...(long_term_habits_add ? { long_term_habits_add } : {}),
-      ...(long_term_habits_remove ? { long_term_habits_remove } : {}),
-      ...(durable_commitments_add ? { durable_commitments_add } : {}),
-      ...(important_non_temporal_facts_add ? { important_non_temporal_facts_add } : {}),
-      ...(plausible_activities_add ? { plausible_activities_add } : {}),
-    };
-  }
-
-  return null;
 }
 
 export function buildPersonaEffectEmission(params: {

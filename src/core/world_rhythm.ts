@@ -1,8 +1,8 @@
 import { getHoliday } from '../lib/holidays';
 import { resolveCountryCodeFromPersona, resolveHemisphereFromPersona } from '../lib/country';
-import { formatDate, parseTimestampParts, TimestampParts, dayOfWeek } from '../lib/time-utils';
-import { ActivityMode } from '../lib/timeline_semantics';
-import { PersonaContractV1 } from '../persona/persona_contract';
+import { formatDate, parseClockToMinutes, parseTimestampParts, type TimestampParts, dayOfWeek } from '../lib/time-utils';
+import type { ActivityMode } from '../lib/timeline_semantics';
+import type { PersonaContractV1 } from '../persona/persona_contract';
 
 export interface WorldRhythmDraftInput {
   timestamp?: string;
@@ -111,60 +111,48 @@ function buildSeasonNotes(season: 'spring' | 'summer' | 'autumn' | 'winter'): st
   }
 }
 
-function describeBand(timeBand: WorldTimeBand, weekday: boolean, holidayKey: string | null): {
-  encouraged_modes: WorldRhythmMode[];
-  discouraged_modes: WorldRhythmMode[];
-  notes: string[];
-} {
-  const notes: string[] = [];
-  const encouraged = new Set<WorldRhythmMode>();
-  const discouraged = new Set<WorldRhythmMode>();
+const BAND_GUIDANCE: Record<WorldTimeBand, {
+  encouraged: WorldRhythmMode[]; discouraged: WorldRhythmMode[]; note: string;
+}> = {
+  late_night: {
+    encouraged: ['sleep', 'rest', 'leisure'], discouraged: ['breakfast', 'lunch', 'dinner', 'errands', 'work_or_study'],
+    note: 'Deep-night slots usually favor sleep, winding down, or very quiet activities.',
+  },
+  early_morning: {
+    encouraged: ['wake_up', 'breakfast', 'commute', 'exercise', 'domestic'], discouraged: ['nightlife'],
+    note: 'Early morning usually fits waking up, breakfast, commuting, or light exercise.',
+  },
+  morning_work: {
+    encouraged: ['work_or_study', 'commute', 'errands'], discouraged: ['sleep', 'nightlife'],
+    note: 'Late morning often fits work, study, focused errands, or commuting.',
+  },
+  midday: {
+    encouraged: ['lunch', 'work_or_study', 'social', 'errands'], discouraged: ['sleep', 'nightlife'],
+    note: 'Midday usually fits lunch, a work break, errands, or a short social moment.',
+  },
+  afternoon: {
+    encouraged: ['work_or_study', 'errands', 'exercise', 'domestic'], discouraged: ['sleep'],
+    note: 'Afternoon often fits work, study, chores, errands, or exercise.',
+  },
+  dinner_window: {
+    encouraged: ['dinner', 'social', 'exercise', 'domestic', 'commute'], discouraged: ['sleep'],
+    note: 'Early evening usually fits dinner, going out, exercise, or returning home.',
+  },
+  evening: {
+    encouraged: ['social', 'leisure', 'domestic', 'rest'], discouraged: ['breakfast'],
+    note: 'Evening often fits leisure, social time, domestic tasks, or gentle decompression.',
+  },
+  late_evening: {
+    encouraged: ['rest', 'sleep', 'leisure'], discouraged: ['breakfast', 'errands'],
+    note: 'Late evening usually fits winding down, resting, or going to sleep.',
+  },
+};
 
-  const addEncouraged = (...modes: WorldRhythmMode[]) => modes.forEach((mode) => encouraged.add(mode));
-  const addDiscouraged = (...modes: WorldRhythmMode[]) => modes.forEach((mode) => discouraged.add(mode));
-
-  switch (timeBand) {
-    case 'late_night':
-      addEncouraged('sleep', 'rest', 'leisure');
-      addDiscouraged('breakfast', 'lunch', 'dinner', 'errands', 'work_or_study');
-      notes.push('Deep-night slots usually favor sleep, winding down, or very quiet activities.');
-      break;
-    case 'early_morning':
-      addEncouraged('wake_up', 'breakfast', 'commute', 'exercise', 'domestic');
-      addDiscouraged('nightlife');
-      notes.push('Early morning usually fits waking up, breakfast, commuting, or light exercise.');
-      break;
-    case 'morning_work':
-      addEncouraged('work_or_study', 'commute', 'errands');
-      addDiscouraged('sleep', 'nightlife');
-      notes.push('Late morning often fits work, study, focused errands, or commuting.');
-      break;
-    case 'midday':
-      addEncouraged('lunch', 'work_or_study', 'social', 'errands');
-      addDiscouraged('sleep', 'nightlife');
-      notes.push('Midday usually fits lunch, a work break, errands, or a short social moment.');
-      break;
-    case 'afternoon':
-      addEncouraged('work_or_study', 'errands', 'exercise', 'domestic');
-      addDiscouraged('sleep');
-      notes.push('Afternoon often fits work, study, chores, errands, or exercise.');
-      break;
-    case 'dinner_window':
-      addEncouraged('dinner', 'social', 'exercise', 'domestic', 'commute');
-      addDiscouraged('sleep');
-      notes.push('Early evening usually fits dinner, going out, exercise, or returning home.');
-      break;
-    case 'evening':
-      addEncouraged('social', 'leisure', 'domestic', 'rest');
-      addDiscouraged('breakfast');
-      notes.push('Evening often fits leisure, social time, domestic tasks, or gentle decompression.');
-      break;
-    case 'late_evening':
-      addEncouraged('rest', 'sleep', 'leisure');
-      addDiscouraged('breakfast', 'errands');
-      notes.push('Late evening usually fits winding down, resting, or going to sleep.');
-      break;
-  }
+function describeBand(timeBand: WorldTimeBand, weekday: boolean, holidayKey: string | null) {
+  const band = BAND_GUIDANCE[timeBand];
+  const notes = [band.note];
+  const encouraged = new Set(band.encouraged);
+  const addEncouraged = (...modes: WorldRhythmMode[]) => modes.forEach(mode => encouraged.add(mode));
 
   if (holidayKey) {
     addEncouraged('social', 'leisure', 'domestic');
@@ -179,7 +167,7 @@ function describeBand(timeBand: WorldTimeBand, weekday: boolean, holidayKey: str
 
   return {
     encouraged_modes: [...encouraged],
-    discouraged_modes: [...discouraged],
+    discouraged_modes: [...band.discouraged],
     notes,
   };
 }
@@ -242,7 +230,7 @@ export function classifyWorldRhythmModes(input: { action?: string; location?: st
       modes.add('sleep');
     }
   }
-  if (matched(text, [/\b(breakfast|coffee|morning meal)\b/, /早餐|早饭|咖啡/])) modes.add('breakfast');
+  if (matched(text, [/\b(breakfast|morning meal)\b/, /早餐|早饭/])) modes.add('breakfast');
   if (matched(text, [/\b(lunch|midday meal)\b/, /午饭|午餐/])) modes.add('lunch');
   if (matched(text, [/\b(dinner|bbq|supper)\b/, /晚饭|晚餐|烧烤/])) modes.add('dinner');
   if (matched(text, [/\b(work|working|study|studying|notes|desk|meeting|organizing)\b/, /工作|学习|整理|书房|会议|记录|待办/])) modes.add('work_or_study');
@@ -258,131 +246,67 @@ export function classifyWorldRhythmModes(input: { action?: string; location?: st
   return [...modes];
 }
 
-function worldModesFromActivityMode(activityMode: ActivityMode): WorldRhythmMode[] {
-  switch (activityMode) {
-    case 'sleep':
-      return ['sleep'];
-    case 'bath':
-      return ['rest', 'domestic'];
-    case 'meal':
-      return [];
-    case 'work_or_study':
-      return ['work_or_study'];
-    case 'commute':
-      return ['commute'];
-    case 'exercise':
-      return ['exercise'];
-    case 'social':
-      return ['social'];
-    case 'shopping':
-      return ['errands', 'social'];
-    case 'leisure':
-      return ['leisure'];
-    case 'domestic':
-      return ['domestic'];
-    case 'errands':
-      return ['errands'];
-    case 'transition':
-      return ['commute'];
-    case 'rest':
-      return ['rest'];
-    default:
-      return [];
-  }
-}
+// A declared activity takes precedence over incidental words in the location.
+// For meals and unclassified scenes the text distinguishes breakfast, lunch and dinner.
+const ACTIVITY_RHYTHM_MODES: Record<ActivityMode, WorldRhythmMode[]> = {
+  sleep: ['sleep'],
+  bath: ['rest', 'domestic'],
+  meal: [],
+  work_or_study: ['work_or_study'],
+  commute: ['commute'],
+  exercise: ['exercise'],
+  social: ['social'],
+  shopping: ['errands', 'social'],
+  leisure: ['leisure'],
+  domestic: ['domestic'],
+  errands: ['errands'],
+  transition: ['commute'],
+  rest: ['rest'],
+  unknown: [],
+};
 
 export type WorldRhythmConstraints = PersonaContractV1['world_rhythm_constraints'];
 
-const DEFAULT_WORLD_RHYTHM_CONSTRAINTS: NonNullable<WorldRhythmConstraints> = {
-  breakfast: { start: '05:00', end: '10:30' },
-  lunch: { start: '11:00', end: '15:00' },
-  dinner: { start: '16:00', end: '22:30' },
-  sleep: { start: '21:00', end: '09:00' },
-  work_or_study: { start: '05:00', end: '03:00' },
-  exercise: { start: '05:30', end: '23:30' },
-  errands: { start: '06:00', end: '23:30' },
-  nightlife: { start: '18:00', end: '06:00' },
-};
+type RhythmWindow = NonNullable<WorldRhythmConstraints>[string];
 
-function isWithinRhythmWindow(hour: number, minute: number, constraint: { start: string; end: string } | { ranges: { start: string; end: string }[] }): boolean {
-  const currentTotal = hour * 60 + minute;
+const RHYTHM_RULES: ReadonlyArray<{ mode: WorldRhythmMode; label: string; window: RhythmWindow }> = [
+  { mode: 'breakfast', label: 'Breakfast-like', window: { start: '05:00', end: '10:30' } },
+  { mode: 'lunch', label: 'Lunch-like', window: { start: '11:00', end: '15:00' } },
+  { mode: 'dinner', label: 'Dinner-like', window: { start: '16:00', end: '22:30' } },
+  { mode: 'sleep', label: 'Sleeping', window: { start: '21:00', end: '09:00' } },
+  { mode: 'work_or_study', label: 'Work or study', window: { start: '05:00', end: '03:00' } },
+  { mode: 'exercise', label: 'Exercise', window: { start: '05:30', end: '23:30' } },
+  { mode: 'errands', label: 'Errands or shopping', window: { start: '06:00', end: '23:30' } },
+  { mode: 'nightlife', label: 'Nightlife', window: { start: '18:00', end: '06:00' } },
+];
+
+function isWithinRhythmWindow(current: number, constraint: RhythmWindow): boolean {
+  if (!constraint || typeof constraint !== 'object') return false;
   const ranges = 'ranges' in constraint ? constraint.ranges : [constraint];
-
-  return ranges.some((range) => {
-    const [startH, startM] = range.start.split(':').map(Number);
-    const [endH, endM] = range.end.split(':').map(Number);
-    const startTotal = startH * 60 + startM;
-    const endTotal = endH * 60 + endM;
-
-    if (startTotal <= endTotal) {
-      return currentTotal >= startTotal && currentTotal <= endTotal;
-    }
-    // Wraps around midnight (e.g., 22:00 to 08:00)
-    return currentTotal >= startTotal || currentTotal <= endTotal;
+  return Array.isArray(ranges) && ranges.some(range => {
+    const start = parseClockToMinutes(range?.start);
+    const end = parseClockToMinutes(range?.end);
+    if (start === null || end === null) return false;
+    return start <= end ? current >= start && current <= end : current >= start || current <= end;
   });
 }
 
-export function validateGeneratedWorldRhythm(draft: WorldRhythmDraftInput, customConstraints?: WorldRhythmConstraints): WorldRhythmValidationResult {
-  if (!draft.timestamp) {
-    return { ok: true, matched_modes: [], issues: [] };
-  }
+export function validateGeneratedWorldRhythm(
+  draft: WorldRhythmDraftInput, customConstraints?: WorldRhythmConstraints,
+): WorldRhythmValidationResult {
+  const parts = draft.timestamp && parseTimestampParts(draft.timestamp);
+  if (!parts) return { ok: true, matched_modes: [], issues: [] };
 
-  const slot = buildWorldRhythmSlot(draft.timestamp);
-  if (!slot) {
-    return { ok: true, matched_modes: [], issues: [] };
-  }
-
-  const explicitActivity = draft.activityMode;
-  const semanticModes = explicitActivity
-    ? worldModesFromActivityMode(explicitActivity)
-    : [];
-  const matchedModes = semanticModes.length > 0
-    ? semanticModes
-    : classifyWorldRhythmModes({
-        action: draft.action,
-        location: draft.location,
-        internalMonologue: draft.internalMonologue,
-      });
-  if (matchedModes.length === 0) {
-    return { ok: true, matched_modes: [], issues: [] };
-  }
-
-  const parts = parseTimestampParts(draft.timestamp);
-  const hour = parts?.hour ?? null;
-  const minute = parts?.minute ?? 0;
+  const semanticModes = draft.activityMode ? ACTIVITY_RHYTHM_MODES[draft.activityMode] : undefined;
+  const matchedModes = semanticModes?.length ? [...semanticModes] : classifyWorldRhythmModes(draft);
+  const current = parts.hour * 60 + parts.minute;
   const issues: string[] = [];
-  const constraints = { ...DEFAULT_WORLD_RHYTHM_CONSTRAINTS, ...customConstraints };
-
-  if (hour !== null) {
-    if (matchedModes.includes('breakfast') && !isWithinRhythmWindow(hour, minute, constraints.breakfast)) {
-      issues.push(`Breakfast-like activity falls outside the plausible window (${JSON.stringify(constraints.breakfast)}).`);
-    }
-    if (matchedModes.includes('lunch') && !isWithinRhythmWindow(hour, minute, constraints.lunch)) {
-      issues.push(`Lunch-like activity falls outside the plausible window (${JSON.stringify(constraints.lunch)}).`);
-    }
-    if (matchedModes.includes('dinner') && !isWithinRhythmWindow(hour, minute, constraints.dinner)) {
-      issues.push(`Dinner-like activity falls outside the plausible window (${JSON.stringify(constraints.dinner)}).`);
-    }
-    if (matchedModes.includes('sleep') && !isWithinRhythmWindow(hour, minute, constraints.sleep)) {
-      issues.push(`Sleeping activity falls outside the plausible window (${JSON.stringify(constraints.sleep)}).`);
-    }
-    if (matchedModes.includes('work_or_study') && !isWithinRhythmWindow(hour, minute, constraints.work_or_study)) {
-      issues.push(`Work or study activity falls outside the plausible window (${JSON.stringify(constraints.work_or_study)}).`);
-    }
-    if (matchedModes.includes('exercise') && !isWithinRhythmWindow(hour, minute, constraints.exercise)) {
-      issues.push(`Exercise activity falls outside the plausible window (${JSON.stringify(constraints.exercise)}).`);
-    }
-    if (matchedModes.includes('errands') && !isWithinRhythmWindow(hour, minute, constraints.errands)) {
-      issues.push(`Errands or shopping activity falls outside the plausible window (${JSON.stringify(constraints.errands)}).`);
-    }
-    if (matchedModes.includes('nightlife') && !isWithinRhythmWindow(hour, minute, constraints.nightlife)) {
-      issues.push(`Nightlife activity falls outside the plausible window (${JSON.stringify(constraints.nightlife)}).`);
+  for (const { mode, label, window } of RHYTHM_RULES) {
+    if (!matchedModes.includes(mode)) continue;
+    const constraint = customConstraints?.[mode] ?? window;
+    if (!isWithinRhythmWindow(current, constraint)) {
+      issues.push(`${label} activity falls outside the plausible window (${JSON.stringify(constraint)}).`);
     }
   }
-
-  return {
-    ok: issues.length === 0,
-    matched_modes: matchedModes,
-    issues,
-  };
+  return { ok: issues.length === 0, matched_modes: matchedModes, issues };
 }

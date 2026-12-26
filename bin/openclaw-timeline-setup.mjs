@@ -1,2 +1,4 @@
 #!/usr/bin/env node
-import '../scripts/setup-openclaw-workspace.mjs';
+import { main } from '../scripts/setup-openclaw-workspace.mjs';
+
+main();

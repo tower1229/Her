@@ -1,5 +1,9 @@
+import type { OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
+
+type CompletionParameters = Parameters<OpenClawPluginApi['runtime']['llm']['complete']>[0];
+
 export interface LlmCompleteRuntimeLike {
-  complete: (params: Record<string, unknown>) => Promise<{
+  complete: (params: CompletionParameters) => Promise<{
     text: string;
     provider?: string;
     model?: string;
@@ -28,7 +32,23 @@ export interface LlmJsonResponse<T = Record<string, unknown>> {
 }
 
 export interface LlmJsonClient {
+  readonly callCount?: number;
   completeJson<T = Record<string, unknown>>(req: LlmJsonRequest): Promise<LlmJsonResponse<T>>;
+}
+
+// One meter per tool invocation. The runtime counter includes provider retries and
+// any legacy persona extraction. Clients without counters expose logical requests.
+export function measureLlmCalls(client?: LlmJsonClient) {
+  if (!client) return;
+  const start = client.callCount ?? 0;
+  let requests = 0;
+  return {
+    get callCount() { return client.callCount === undefined ? requests : client.callCount - start; },
+    completeJson<T>(request: LlmJsonRequest) {
+      requests++;
+      return client.completeJson<T>(request);
+    },
+  };
 }
 
 export function extractJsonObjectFromText(raw: string): string {
@@ -74,7 +94,9 @@ export function extractJsonObjectFromText(raw: string): string {
  * third-party plugins MUST NOT pass `model` overrides ("Plugin LLM completion cannot override the target model.").
  */
 export function createLlmJsonClient(llmRuntime?: LlmCompleteRuntimeLike): LlmJsonClient {
+  let calls = 0;
   return {
+    get callCount() { return calls; },
     async completeJson<T = Record<string, unknown>>(req: LlmJsonRequest): Promise<LlmJsonResponse<T>> {
       if (!llmRuntime || typeof llmRuntime.complete !== 'function') {
         throw new Error('OpenClaw api.runtime.llm.complete is unavailable');
@@ -82,7 +104,7 @@ export function createLlmJsonClient(llmRuntime?: LlmCompleteRuntimeLike): LlmJso
       const timeoutMs = req.timeoutMs ?? 45_000;
       const deadline = Date.now() + timeoutMs;
       const agentId = req.agentId || 'main';
-      const commonExtras: Record<string, unknown> = {
+      const commonExtras = {
         ...(req.useUtilityModel ? { useUtilityModel: true } : {}),
         ...(typeof req.maxTokens === 'number' && req.maxTokens > 0 ? { maxTokens: req.maxTokens } : {}),
         ...(req.reasoning ? { reasoning: req.reasoning } : {}),
@@ -92,6 +114,7 @@ export function createLlmJsonClient(llmRuntime?: LlmCompleteRuntimeLike): LlmJso
       // 1. Prefer direct provider completion with native JSON responseFormat (no model override).
       try {
         const remainingDirectMs = Math.max(1_000, deadline - Date.now());
+        calls++;
         const res = await llmRuntime.complete({
           agentId,
           systemPrompt: req.systemPrompt,
@@ -125,6 +148,7 @@ export function createLlmJsonClient(llmRuntime?: LlmCompleteRuntimeLike): LlmJso
 
       // 2. Fallback to isolated-agent-runtime (for CLI/harness backends) within shared deadline.
       try {
+        calls++;
         const res = await llmRuntime.complete({
           agentId,
           systemPrompt: req.systemPrompt,

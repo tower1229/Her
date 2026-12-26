@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -17,17 +18,25 @@ function getYearRange(anchorYear) {
 
 async function fetchPublicHolidays(year, countryCode) {
   const url = `https://date.nager.at/api/v3/PublicHolidays/${year}/${countryCode}`;
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
   if (!res.ok) {
     throw new Error(`Failed to fetch ${countryCode} ${year}: ${res.status} ${res.statusText}`);
   }
   const payload = await res.json();
-  if (!Array.isArray(payload)) {
+  if (!Array.isArray(payload) || !payload.length) {
     throw new Error(`Unexpected payload for ${countryCode} ${year}`);
   }
-  return payload
-    .filter((item) => typeof item?.date === 'string' && typeof item?.name === 'string')
-    .map((item) => ({ date: item.date, name: item.name }));
+  return payload.map(item => {
+    const { date, name } = item ?? {};
+    const ms = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? Date.parse(date) : NaN;
+    // The service may report an observed New Year's Day on the preceding Dec 31.
+    if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 10) !== date ||
+        ms < Date.UTC(year - 1, 11, 31) || ms > Date.UTC(year + 1, 0, 1) ||
+        typeof name !== 'string' || !name.trim()) {
+      throw new Error('Invalid holiday in ' + countryCode + ' ' + year);
+    }
+    return { date, name: name.trim() };
+  });
 }
 
 function stableHolidayMap(holidayMap) {
@@ -60,7 +69,7 @@ function renderGeneratedModule(holidayMap, years) {
   for (const [key, entries] of Object.entries(holidayMap)) {
     lines.push(`  "${key}": [`);
     for (const entry of entries) {
-      lines.push(`    { date: "${entry.date}", name: ${JSON.stringify(entry.name)} },`);
+      lines.push(`    { date: ${JSON.stringify(entry.date)}, name: ${JSON.stringify(entry.name)} },`);
     }
     lines.push('  ],');
   }
@@ -83,7 +92,13 @@ async function main() {
 
   const stableMap = stableHolidayMap(holidayMap);
   const content = renderGeneratedModule(stableMap, years);
-  fs.writeFileSync(outputPath, `${content}\n`, 'utf8');
+  const staged = outputPath + '.' + randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(staged, content + '\n', { flag: 'wx' });
+    fs.renameSync(staged, outputPath);
+  } finally {
+    if (fs.existsSync(staged)) fs.unlinkSync(staged);
+  }
   console.log(`Generated holiday data at ${path.relative(repoRoot, outputPath)} for ${years[0]}-${years[years.length - 1]}.`);
 }
 

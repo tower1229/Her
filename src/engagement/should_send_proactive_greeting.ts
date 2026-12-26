@@ -1,6 +1,7 @@
-import { TimelineEventV3 } from '../lib/types';
-import { PersonaContractV1 } from '../persona/persona_contract';
-import {
+import { parseClockToMinutes } from '../lib/time-utils';
+import type { TimelineEventV3 } from '../lib/types';
+import type { PersonaContractV1 } from '../persona/persona_contract';
+import type {
   EngagementDecisionSummary,
   EngagementStateV3,
   ResolvedActiveHours,
@@ -13,6 +14,7 @@ export type IdleCheckinReasonCode =
   | 'missing_last_user_message'
   | 'quiet_hours'
   | 'min_interval_not_reached'
+  | 'migration_blocked'
   | 'opted_out'
   | 'penalty_threshold_not_reached'
   | 'pending_send_inflight'
@@ -32,7 +34,7 @@ const DO_NOT_DISTURB_ACTIVITY_MODES = new Set(['sleep', 'bath']);
 function hoursSince(earlierIso: string | null, now: Date): number | null {
   if (!earlierIso) return null;
   const earlier = new Date(earlierIso);
-  if (Number.isNaN(earlier.getTime())) return null;
+  if (!Number.isFinite(now.getTime()) || !Number.isFinite(earlier.getTime())) return null;
   return (now.getTime() - earlier.getTime()) / 3_600_000;
 }
 
@@ -84,7 +86,7 @@ function resolveLocalClock(now: Date, timeZone: string): { label: string; minute
       timeZone,
       hour: '2-digit',
       minute: '2-digit',
-      hour12: false,
+      hourCycle: 'h23',
     }).formatToParts(now);
     const hour = Number(parts.find((part) => part.type === 'hour')?.value ?? 'NaN');
     const minute = Number(parts.find((part) => part.type === 'minute')?.value ?? 'NaN');
@@ -96,27 +98,16 @@ function resolveLocalClock(now: Date, timeZone: string): { label: string; minute
       minutes: hour * 60 + minute,
     };
   } catch {
-    return resolveLocalClock(now, 'UTC');
+    // An unknown timezone cannot establish the recipient's allowed hours.
+    return { label: 'unknown', minutes: null };
   }
 }
 
-function parseClockToMinutes(raw?: string): number | null {
-  if (!raw) return null;
-  const match = raw.match(/^(\d{2}):(\d{2})$/);
-  if (!match) return null;
-  const hours = Number(match[1]);
-  const minutes = Number(match[2]);
-  if (hours === 24 && minutes === 0) return 1_440;
-  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
-  return hours * 60 + minutes;
-}
-
 function isWithinActiveHours(localMinutes: number | null, activeHours: ResolvedActiveHours): boolean {
-  if (localMinutes === null) return true;
+  if (localMinutes === null) return false;
   const start = parseClockToMinutes(activeHours.start);
   const end = parseClockToMinutes(activeHours.end);
-  if (start === null || end === null) return true;
-  if (start === end) return false;
+  if (start === null || end === null || start === 1440 || start === end) return false;
   if (end > start) return localMinutes >= start && localMinutes < end;
   return localMinutes >= start || localMinutes < end;
 }
@@ -170,6 +161,9 @@ export function shouldSendProactiveGreeting(
 
   if (!config.enabled) {
     return buildDecision(false, 'disabled', idleHours, localClock.label, snapshot);
+  }
+  if (state.legacy_migration === 'blocked') {
+    return buildDecision(false, 'migration_blocked', idleHours, localClock.label, snapshot);
   }
   if (state.proactive_opt_out) {
     return buildDecision(false, 'opted_out', idleHours, localClock.label, snapshot);

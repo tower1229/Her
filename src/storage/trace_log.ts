@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-export function appendTraceLog(record: Record<string, unknown>, traceLogPath?: string): boolean {
+export function appendTraceLog(record: object, traceLogPath?: string): boolean {
   if (!traceLogPath) return false;
   try {
     fs.mkdirSync(path.dirname(traceLogPath), { recursive: true });

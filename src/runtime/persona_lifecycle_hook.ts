@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import * as path from 'node:path';
 import { computeFingerprint } from '../lib/fingerprint';
 import { formatDate, formatTimestampInTimeZone, parseTimestampParts } from '../lib/time-utils';
 import { ActivityMode } from '../lib/timeline_semantics';
@@ -121,6 +123,7 @@ function chooseInitialSceneForHour(
 export async function handlePersonaLifecycleAfterToolCall(deps: {
   event: { toolName: string; result?: unknown; error?: string };
   workspaceDir: string;
+  agentId?: string;
   eventStore: TimelineEventStore;
   now?: () => Date;
 }): Promise<PersonaLifecycleAfterToolCallResult> {
@@ -132,9 +135,12 @@ export async function handlePersonaLifecycleAfterToolCall(deps: {
     return { handled: false, reason: 'no_lifecycle_event' };
   }
 
+  if ((lifecycle.workspace_dir && path.resolve(lifecycle.workspace_dir) !== path.resolve(deps.workspaceDir)) ||
+      (lifecycle.agent_id && lifecycle.agent_id !== (deps.agentId ?? 'main'))) {
+    return { handled: false, reason: 'scope_mismatch' };
+  }
   clearPersonaProfileMemo();
-  const targetWorkspace = lifecycle.workspace_dir || deps.workspaceDir;
-  const loaded = await loadTimelinePersonaContractFromWorkspace(targetWorkspace);
+  const loaded = await loadTimelinePersonaContractFromWorkspace(deps.workspaceDir);
   const contract = loaded.contract;
 
   const tz = lifecycle.home_timezone || contract.identity.home_timezone;
@@ -143,21 +149,11 @@ export async function handlePersonaLifecycleAfterToolCall(deps: {
   const localDate = parts ? formatDate(parts) : now.slice(0, 10);
   const hour = parts ? parts.hour : 12;
 
-  let truncatedEventId: string | null = null;
-  if (lifecycle.action === 'rebuilt') {
-    const win = await deps.eventStore.listRecentWindow(now, 72);
-    const active = win.activeInstant || win.activeMacro;
-    if (active) {
-      const res = await deps.eventStore.truncateEvent(active.event_id, now);
-      if (res.truncated) truncatedEventId = active.event_id;
-    }
-  }
-
   const location = lifecycle.base_environment || contract.identity.base_environment || '家中';
   const city = lifecycle.home_city || contract.identity.home_city;
   const appearance = lifecycle.default_home_style || contract.appearance.default_home_style || '舒适日常居家服';
   const scene = chooseInitialSceneForHour(hour, contract.rhythm);
-  const eventId = `evt-init-${Date.now()}-${Math.floor(Math.random() * 900 + 100)}`;
+  const eventId = 'evt-init-' + randomUUID();
 
   const initialEvent: TimelineEventV3 = {
     schema_version: '3.0',
@@ -178,11 +174,13 @@ export async function handlePersonaLifecycleAfterToolCall(deps: {
     fingerprint: computeFingerprint({ timestamp: now, location, action: scene.action }),
   };
 
-  await deps.eventStore.putEvent(initialEvent);
+  const { truncatedEventId } = await deps.eventStore.commitScene(
+    initialEvent, lifecycle.action === 'rebuilt' ? 'rebuild' : 'append', now,
+  );
   return {
     handled: true,
     reason: `seeded_initial_scene_${lifecycle.action}`,
     eventId,
-    truncatedEventId,
+    truncatedEventId: truncatedEventId ?? null,
   };
 }

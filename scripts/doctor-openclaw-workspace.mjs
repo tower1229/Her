@@ -1,22 +1,18 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import os from 'node:os';
+import { TIMELINE_PLUGIN_ID, TIMELINE_VERSION, readConfig, runWorkspaceCli, timelineEntry } from './workspace-config.mjs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { inspectLegacyEngagement } from './legacy-engagement.cjs';
+import { checkProactiveAutomation, hasRetiredHeartbeat } from './proactive-automation.mjs';
 
-const TIMELINE_PLUGIN_ID = 'stella-timeline-plugin';
-
-function defaultOpenClawHome() {
-  const envHome = process.env.OPENCLAW_STATE_DIR || process.env.OPENCLAW_HOME;
-  if (typeof envHome === 'string' && envHome.trim()) return path.resolve(envHome);
-  return path.join(os.homedir(), '.openclaw');
-}
-
-export function diagnoseTimelineV3({ workspaceDir, configPath }) {
+export function diagnoseTimelineV3({ workspaceDir, configPath, agentId, automationId }) {
   const issues = [];
   const warnings = [];
+  let legacyRoot;
+  let greetingsEnabled = false;
   const info = {
-    version: '3.0.0',
+    version: TIMELINE_VERSION,
     workspaceDir,
     configPath,
     hasManagedPersonaProfile: fs.existsSync(path.join(workspaceDir, 'persona', 'PERSONA_PROFILE.md')),
@@ -34,8 +30,10 @@ export function diagnoseTimelineV3({ workspaceDir, configPath }) {
   if (!fs.existsSync(configPath)) {
     issues.push(`OpenClaw config not found at ${configPath}`);
   } else {
-    const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    const entry = cfg?.plugins?.entries?.[TIMELINE_PLUGIN_ID];
+    const { config: cfg } = readConfig(configPath);
+    const entry = timelineEntry(cfg);
+    legacyRoot = entry?.config?.legacyEngagementRoot ?? entry?.config?.canonicalMemoryRoot;
+    if (hasRetiredHeartbeat(cfg)) warnings.push('Run openclaw doctor --fix to migrate retired heartbeat settings.');
     if (!entry || entry.enabled === false) {
       issues.push(`Plugin ${TIMELINE_PLUGIN_ID} is not enabled in openclaw.json`);
     } else {
@@ -47,6 +45,19 @@ export function diagnoseTimelineV3({ workspaceDir, configPath }) {
       }
       if (Object.hasOwn(entry.hooks || {}, 'allowPromptInjection')) {
         warnings.push('Deprecated hooks.allowPromptInjection key present; run openclaw-timeline-setup to migrate to allowPromptModification.');
+      }
+      greetingsEnabled = entry.config?.proactiveGreeting?.enabled === true;
+      if (greetingsEnabled) {
+        try {
+          const owner = entry.config.proactiveGreeting.agentId;
+          if (!owner && Object.keys(cfg.agents?.entries ?? {}).length > 1) {
+            throw new Error('Set proactiveGreeting.agentId with setup --enable-proactive-greeting --agent <id>.');
+          }
+          if (owner && agentId && owner !== agentId) throw new Error('The configured greeting agent differs from --agent.');
+          info.automation = checkProactiveAutomation({ config: cfg, configPath, workspaceDir, agentId: owner || agentId, automationId });
+        } catch (error) {
+          issues.push(error.message);
+        }
       }
     }
   }
@@ -62,8 +73,12 @@ export function diagnoseTimelineV3({ workspaceDir, configPath }) {
       warnings.push('Legacy v2 "## Timeline Daily Log Contract" section found in AGENTS.md; remove it so the agent does not write timeline entries into memory/YYYY-MM-DD.md.');
     }
   }
-  if (fs.existsSync(path.join(workspaceDir, 'memory', 'engagement_state.json'))) {
-    warnings.push('Legacy v2 memory/engagement_state.json found; Timeline v3 stores engagement state in OpenClaw openKeyedStoreV2 and this file can be removed.');
+  const legacy = inspectLegacyEngagement(workspaceDir, legacyRoot);
+  info.legacyEngagement = legacy.status;
+  if (legacy.status === 'blocked') {
+    (greetingsEnabled ? issues : warnings).push(legacy.reason + ' Unverified consent blocks proactive greetings.');
+  } else if (legacy.status === 'valid') {
+    warnings.push('Keep the legacy engagement_state.json as a backup. Consent is imported on first use by each agent.');
   }
   if (fs.existsSync(path.join(workspaceDir, '.timeline-cache'))) {
     warnings.push('Legacy v2 .timeline-cache directory found; Timeline v3 caches persona extraction in OpenClaw openKeyedStoreV2 and this directory can be removed.');
@@ -79,16 +94,12 @@ export function diagnoseTimelineV3({ workspaceDir, configPath }) {
   return { ok: issues.length === 0, issues, warnings, info };
 }
 
-function main() {
-  let workspaceDir = path.resolve(process.cwd());
-  let configPath = process.env.OPENCLAW_CONFIG_PATH || path.join(defaultOpenClawHome(), 'openclaw.json');
-  for (let i = 2; i < process.argv.length; i += 1) {
-    if (process.argv[i] === '--workspace') workspaceDir = path.resolve(process.argv[++i] || '');
-    else if (process.argv[i] === '--openclaw-config') configPath = path.resolve(process.argv[++i] || '');
-  }
-  const report = diagnoseTimelineV3({ workspaceDir, configPath });
-  console.log(JSON.stringify(report, null, 2));
-  process.exit(report.ok ? 0 : 1);
+export function main() {
+  runWorkspaceCli('doctor', ({ workspace, agentId, automationId, openClawConfigPath }) => {
+    const report = diagnoseTimelineV3({ workspaceDir: workspace, configPath: openClawConfigPath, agentId, automationId });
+    console.log(JSON.stringify(report, null, 2));
+    process.exitCode = report.ok ? 0 : 1;
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

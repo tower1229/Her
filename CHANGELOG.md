@@ -2,7 +2,17 @@
 
 ## [3.0.0]
 
-- **OpenClaw `>=2026.12.21` 原生架构升级（路线 B）**：全面迁至 `definePluginEntry`、`openKeyedStoreV2`（`timeline-events-v3` / `timeline-engagement-v3` / `timeline-persona-cache-v3`）与单次 `api.runtime.llm.complete`（禁止 `model` 覆盖，自动支持 direct → isolated 回退）；彻底移除 v2 多层 Subagent 编排、每日 Markdown 日记（`memory/YYYY-MM-DD.md`）、`HEARTBEAT.md`、`.timeline-cache/` 及侵入式 `AGENTS.md`/`SOUL.md` 模板修补。
+- 更新开发工具链至 TypeScript 7.1、Jest 30.5 和 esbuild 0.28。类型检查独立执行，测试辅助实现不进入发布包。开发依赖的版本选择和遗留告警见[验收指南](./docs/testing-guide.md)。
+- 统一模型、结构化工具和后台抽取的事件校验。拒绝不完整的地点与动作组合，保留毫秒并按请求时区归日。修复咖啡馆被判为早餐，以及跨年调休查询遗漏。
+- 问候时区或时段无效时保持静默。拒绝损坏的 v3 状态，并保留原记录以便从可信备份恢复。
+- 统一人设字段和作息窗口校验，损坏缓存可重新抽取。增强配置、同步与发布准备的异常保护，本机同步保留清单外文件。
+
+- 时间线、缓存与问候状态按 agent 和工作区隔离。保留无法归属的预览版记录。存储改用分页范围查询、ID 索引和事务提交，并发替换或历史补录不会截断更新的场景。
+- 从 v2 只读导入拒收、多人冲突和频率限制。预期数据缺失或损坏时暂停问候。升级前保留 `engagement_state.json` 和宿主备份。
+- 修复两个 npm 命令入口。`--enable-proactive-greeting` 检查并启用选定 agent 已有的所有者私聊任务，停用旧版 heartbeat 配置写入。详见[升级说明](./docs/proactive-greeting.md)。
+- 快速读取和结构化切换复用已验证的人设缓存，冷缓存时不会调用模型。工具摘要和 trace 计入慢路径的人设抽取与模型回退。
+
+- **OpenClaw `>=2026.12.21` 原生架构升级（路线 B）**：全面迁至 `definePluginEntry`、`openKeyedStoreV2`（`timeline-events-v3` / `timeline-engagement-v3` / `timeline-persona-cache-v3`）与 `api.runtime.llm.complete`（禁止 `model` 覆盖，自动支持 direct → isolated 回退）；彻底移除 v2 多层 Subagent 编排、每日 Markdown 日记（`memory/YYYY-MM-DD.md`）、`HEARTBEAT.md`、`.timeline-cache/` 及侵入式 `AGENTS.md`/`SOUL.md` 模板修补。
 - **6 个 Typed Hooks 与意图分层热路径**：
   - `before_prompt_build`（严格零 LLM）：闲聊/打招呼仅注入静默背景原则与 `[TIMELINE_SILENT_BACKGROUND]`；时间/场景/穿搭/自拍/状态切换问句注入完整 `[TIMELINE_V3_CONTEXT]`（含 `[TIMELINE_ACTIVE_SCENE]`、近 72h 摘要、世界节律、人设锚点与对话粘性）。
   - `agent_end`（`KeyedAsyncQueue` 同会话串行）：后台调用 `api.runtime.llm.complete`（utility 模式、`reasoning: 'off'`、`maxTokens: 600`、22s 上限）异步沉淀隐式生活事实与视觉细节，经 `event_guard` 校验写入 `openKeyedStoreV2` 并截断旧活跃事件。
@@ -10,8 +20,8 @@
   - `heartbeat_prompt_contribution` / `message_received` / `message_sent`：主动问候 v3 状态机（CAS 并发安全、睡眠/洗澡避让、Persona 睡眠窗与 `closeness_preference` 频控倍率、单用户守卫、opt-out/opt-in、pending 超时自愈）。
 - **三件套协同契约 v2（C-1）**：
   - `timeline_transition` 支持 6 域封闭演化 Patch（`relocation`、`career_change`、`durable_rhythm_change`、`appearance_style_shift`、`living_environment_change`、`durable_habit_change`），通过 `after_tool_call_v2` 标准化 `persona_effect` 载荷与确定性 `sha256` 摘要供 `Zhuang-Yan v2.0` 原子消费。
-  - `timeline_resolve` 当前态 / `read_only_fast` 零 LLM 毫秒级返回 `result.consumption.{query, fact, scene, selfie_ready}`（持久化光线/构图/道具/宏观阶段），支持 `Stella-Selfie` v2.1+ 直接消费与 `[TIMELINE_ACTIVE_SCENE]` 零工具复用。
-- **非独占记忆与指令扩展**：注册 `registerMemoryPromptSupplement`、`registerMemoryCorpusSupplement`、会话扩展 `timeline_active` 及零 LLM `/timeline` 状态指令；CLI `openclaw-timeline-setup` / `openclaw-timeline-doctor` 仅维护 `openclaw.json`（含 `--enable-proactive-greeting` 同步配置 `heartbeat`），零工作区文件污染。
+  - `timeline_resolve` 命中瞬时场景或使用 `read_only_fast` 时零 LLM 返回 `result.consumption.{query, fact, scene, selfie_ready}`（持久化光线/构图/道具/宏观阶段），支持 `Stella-Selfie` v2.1+ 直接消费与 `[TIMELINE_ACTIVE_SCENE]` 零工具复用。
+- **非独占记忆与指令扩展**：注册 `registerMemoryPromptSupplement`、`registerMemoryCorpusSupplement`、会话扩展 `timeline_active` 及零 LLM `/timeline` 状态指令；CLI `openclaw-timeline-setup` / `openclaw-timeline-doctor` 仅维护 `openclaw.json` 及显式选择的自动化任务，零工作区文件污染。
 
 ## [2.10.0]
 

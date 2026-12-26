@@ -15,7 +15,7 @@ describe('Zhuang-Yan v2.0 after_tool_call_v2 emission contract (TC-10.3 ~ TC-10.
       timezone: ' Asia/Shanghai ',
       extraIgnored: true,
     });
-    expect(reloc).toEqual({
+    expect(reloc).toStrictEqual({
       type: 'relocation',
       city: 'Hangzhou',
       country: 'CN',
@@ -48,7 +48,7 @@ describe('Zhuang-Yan v2.0 after_tool_call_v2 emission contract (TC-10.3 ~ TC-10.
       aesthetic_bias: ' 清冷胶片感 ',
       style_constraints_add: [' 避免荧光色 ', '避免荧光色', ''],
     });
-    expect(styleShift).toEqual({
+    expect(styleShift).toStrictEqual({
       type: 'appearance_style_shift',
       default_outing_style: '锁骨短发配极简风衣',
       aesthetic_bias: '清冷胶片感',
@@ -61,7 +61,7 @@ describe('Zhuang-Yan v2.0 after_tool_call_v2 emission contract (TC-10.3 ~ TC-10.
       base_environment: ' 带露台的新公寓 ',
       common_zones_add: ['楼下独立书店'],
     });
-    expect(envChange).toEqual({
+    expect(envChange).toStrictEqual({
       type: 'living_environment_change',
       base_environment: '带露台的新公寓',
       common_zones_add: ['楼下独立书店'],
@@ -72,12 +72,18 @@ describe('Zhuang-Yan v2.0 after_tool_call_v2 emission contract (TC-10.3 ~ TC-10.
       long_term_habits_add: ['每天给橘猫团子梳毛'],
       plausible_activities_add: ['周六去上陶艺课'],
     });
-    expect(habitChange).toEqual({
+    expect(habitChange).toStrictEqual({
       type: 'durable_habit_change',
       long_term_habits_add: ['每天给橘猫团子梳毛'],
       plausible_activities_add: ['周六去上陶艺课'],
     });
   });
+
+  it.each(['appearance_style_shift', 'living_environment_change', 'durable_habit_change'])(
+    'ignores fields from other patch domains and rejects an empty %s', type => {
+      expect(normalizePersonaPatchV1({ type, city: 'Tokyo', unsupported: 'not part of the effect' })).toBeNull();
+    },
+  );
 
   it('builds a standardized after_tool_call_v2 emission envelope with resolved workspace path and patch_digest', () => {
     const emission = buildPersonaEffectEmission({

@@ -31,13 +31,14 @@
     "typecheck": "tsc --noEmit",
     "test": "node node_modules/jest/bin/jest.js --runInBand",
     "test:unit": "node node_modules/jest/bin/jest.js --runInBand",
+    "test:deps": "node ./scripts/check-development-dependencies.mjs",
     "test:smoke": "node ./scripts/run-openclaw-smoke.mjs",
     "test:e2e": "node ./scripts/run-openclaw-smoke.mjs --with-e2e",
     "generate:holidays": "node ./scripts/generate-holidays.mjs",
     "setup:workspace": "node ./scripts/setup-openclaw-workspace.mjs",
     "doctor:workspace": "node ./scripts/doctor-openclaw-workspace.mjs",
     "sync:local-openclaw": "node ./scripts/sync-local-openclaw.mjs",
-    "verify": "npm run typecheck && npm run build && npm run test:unit",
+    "verify": "npm run test:deps && npm run typecheck && npm run build && npm run test:unit",
     "pack:plugin": "npm pack",
     "release": "node ./scripts/release.mjs",
     "release:clawhub": "node ./scripts/release-clawhub.mjs"
@@ -59,19 +60,48 @@
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",
-    "@types/node": "^25.x",
-    "jest": "^30.x",
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "jest": "^30.5.2",
     "openclaw": "2026.12.21",
-    "ts-jest": "^29.x",
-    "typescript": "^6.x"
+    "typescript": "^7.1.2"
+  },
+  "overrides": {
+    "linkedom@0.18.15": {
+      "htmlparser2": "12.0.0"
+    },
+    "openclaw@2026.12.21": {
+      "minimatch": "11.0.27",
+      "npm": "12.2.3",
+      "parse5": "8.1.1"
+    },
+    "@jest/reporters@30": {
+      "glob": "15.0.15"
+    },
+    "jest-config@30": {
+      "glob": "15.0.15"
+    },
+    "jest-runtime@30": {
+      "glob": "15.0.15"
+    },
+    "test-exclude@7": {
+      "glob": "15.0.15",
+      "minimatch": "11.0.27"
+    }
   },
   "main": "dist/index.js",
   "files": [
     "dist",
     "bin",
     "scripts/doctor-openclaw-workspace.mjs",
+    "scripts/proactive-automation.mjs",
+    "scripts/legacy-engagement.cjs",
+    "scripts/workspace-config.mjs",
     "scripts/setup-openclaw-workspace.mjs",
     "skills",
+    "assets/Her.webp",
+    "docs",
+    "CHANGELOG.md",
     "openclaw.plugin.json",
     "LICENSE",
     "README.md",

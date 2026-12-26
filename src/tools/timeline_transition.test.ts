@@ -1,7 +1,8 @@
+import { PERSONA_EFFECT_PROTOCOL, computePatchDigest } from '../persona/persona_effect_exchange';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { createInMemoryKeyedStoreV2 } from '../storage/keyed_store_adapter';
+import { createInMemoryKeyedStoreV2 } from '../testing/in_memory_keyed_store';
 import { TimelineEventStore } from '../storage/timeline_event_store';
 import { TimelineEventV3 } from '../lib/types';
 import { emptyPersonaContract } from '../persona/persona_contract';
@@ -9,6 +10,23 @@ import { timelineTransition } from './timeline_transition';
 import { LlmJsonClient } from '../runtime/llm_json_client';
 
 describe('timelineTransition v3 (TC-08)', () => {
+  it('serializes competing interrupts even when the initial window was empty', async () => {
+    const backend = createInMemoryKeyedStoreV2<TimelineEventV3>();
+    const now = '2026-12-25T14:20:00+08:00';
+    const results = await Promise.all(['阳台', '书房', '公园'].map(location =>
+      timelineTransition({ location, action: '看书', mode: 'interrupt', activityMode: 'leisure' }, {
+        store: new TimelineEventStore(backend),
+        workspaceDir: '/ws',
+        currentTime: async () => ({ now, timezone: 'Asia/Shanghai' }),
+        personaContext: async () => ({ contract: emptyPersonaContract(), should_constrain_generation: false }),
+      }),
+    ));
+    expect(results.every(result => result.ok)).toBe(true);
+    const window = await new TimelineEventStore(backend).listRecentWindow(now);
+    expect(window.activeEvents).toHaveLength(1);
+    expect(window.recentEvents.filter(event => event.status === 'truncated')).toHaveLength(2);
+  });
+
   it('commits structured transition with ZERO LLM calls and truncates prior active event (TC-08.1 & TC-08.5)', async () => {
     const store = new TimelineEventStore(createInMemoryKeyedStoreV2<TimelineEventV3>());
     await store.putEvent({
@@ -161,7 +179,6 @@ describe('timelineTransition v3 (TC-08)', () => {
     const workspaceDir = path.join(temp, 'workspace');
     try {
       fs.mkdirSync(workspaceDir, { recursive: true });
-      const { PERSONA_EFFECT_PROTOCOL, computePatchDigest } = await import('../persona/persona_effect_exchange');
       const patch = { type: 'relocation' as const, city: 'Hangzhou' };
       const expectedDigest = computePatchDigest(patch);
 

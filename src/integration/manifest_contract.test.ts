@@ -48,11 +48,13 @@ describe('manifest, metadata, package files, and setup configSchema contract', (
     const sampleTop: Record<string, unknown> = { __unknownTopKey__: true };
     for (const k of schemaTopKeys) {
       if (k === 'proactiveGreeting') continue;
-      sampleTop[k] = k === 'traceLogPath' ? '/tmp/trace.log' : k.startsWith('enable') ? true : 42;
+      const rule = manifest.configSchema.properties[k];
+      sampleTop[k] = rule.default ?? (k === 'traceLogPath' ? '/tmp/trace.log' : 'memory');
     }
     const sampleGreeting: Record<string, unknown> = { __unknownGreetingKey__: true };
     for (const k of schemaGreetingKeys) {
-      sampleGreeting[k] = k === 'userTimezone' || k.startsWith('activeHours') ? '09:00' : k === 'enabled' || k === 'singleUserGuard' ? true : 10;
+      const rule = manifest.configSchema.properties.proactiveGreeting.properties[k];
+      sampleGreeting[k] = rule.default ?? (k === 'agentId' ? 'main' : 'Asia/Shanghai');
     }
     sampleTop.proactiveGreeting = sampleGreeting;
 
@@ -66,6 +68,8 @@ describe('manifest, metadata, package files, and setup configSchema contract', (
       execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' }),
     );
     expect(Object.keys(patchedConfig).sort()).toEqual(schemaTopKeys);
+    expect(patchedConfig.legacyEngagementRoot).toBe('memory');
+    expect(patchedConfig.proactiveGreeting.enabled).toBe(false);
     expect(Object.keys(patchedConfig.proactiveGreeting).sort()).toEqual(schemaGreetingKeys);
     expect(patchedConfig.__unknownTopKey__).toBeUndefined();
     expect(patchedConfig.proactiveGreeting.__unknownGreetingKey__).toBeUndefined();

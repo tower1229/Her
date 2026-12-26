@@ -29,11 +29,9 @@ export function checkSceneDiversityHint(dayEvents: readonly TimelineEventV3[]): 
     (e) => e.activity_mode !== 'sleep' && e.activity_mode !== 'work_or_study',
   );
   const recent3 = nonSleepWork.slice(-3);
-  if (
-    recent3.length === 3
-    && recent3.every((e) => e.activity_mode === recent3[0].activity_mode)
-  ) {
-    return `Same activity_mode (${recent3[0].activity_mode}) repeated 3 consecutive times today; prefer an outdoor, social, exercise, or varied activity.`;
+  const repeatedMode = recent3[0]?.activity_mode;
+  if (recent3.length === 3 && recent3.every(e => e.activity_mode === repeatedMode)) {
+    return `Same activity_mode (${repeatedMode}) repeated 3 consecutive times today; prefer an outdoor, social, exercise, or varied activity.`;
   }
   if (dayEvents.length >= 3 && dayEvents.slice(-3).every((e) => INDOOR_ACTIVITY_MODES.has(e.activity_mode))) {
     return 'Last 3 events today were all indoor; consider outdoor, social, exercise, or shopping activities when plausible.';
@@ -45,20 +43,21 @@ export function validateAndNormalizeEvent(input: EventGuardInput): EventGuardRes
   const issues: string[] = [];
   const { candidate, nowIso, dayEvents, parentEvent, persona, appearanceLogic, allowFuture = false } = input;
 
-  if (!candidate.location?.trim()) issues.push('missing_location');
-  if (!candidate.action?.trim()) issues.push('missing_action');
-  if (!candidate.timestamp?.trim() || Number.isNaN(timestampMillis(candidate.timestamp))) {
-    issues.push('invalid_timestamp');
-  }
-  if (!isActivityMode(candidate.activity_mode)) {
-    issues.push(`invalid_activity_mode:${String(candidate.activity_mode)}`);
-  }
+  if (typeof candidate.location !== 'string' || !candidate.location.trim()) issues.push('missing_location');
+  if (typeof candidate.action !== 'string' || !candidate.action.trim()) issues.push('missing_action');
+  if (!isActivityMode(candidate.activity_mode)) issues.push('invalid_activity_mode');
 
   const eventMs = timestampMillis(candidate.timestamp);
   const nowMs = timestampMillis(nowIso);
-  if (!allowFuture && Number.isFinite(eventMs) && Number.isFinite(nowMs) && eventMs > nowMs + 60_000) {
-    issues.push('future_event_not_allowed');
+  if (!Number.isFinite(eventMs)) issues.push('invalid_timestamp');
+  if (!Number.isFinite(nowMs)) issues.push('invalid_anchor');
+  if (!allowFuture && eventMs > nowMs) issues.push('future_event_not_allowed');
+  const duration = candidate.estimated_duration_minutes;
+  if (!Number.isSafeInteger(duration) || duration <= 0 ||
+      !Number.isFinite(new Date(eventMs + duration * 60_000).getTime())) {
+    issues.push('invalid_duration');
   }
+  if (issues.length) return { ok: false, issues };
 
   // Anti-recursion guard: never refine an event that is itself a refined child phase.
   if (candidate.parent_event_tag && parentEvent?.parent_event_tag) {
@@ -114,7 +113,6 @@ export function validateAndNormalizeEvent(input: EventGuardInput): EventGuardRes
     appearance: appearanceRes.appearance,
     appearance_change_expected: appearanceRes.changeExpected,
     ...(appearanceRes.changeReason ? { appearance_change_reason: appearanceRes.changeReason } : {}),
-    estimated_duration_minutes: Math.max(1, Math.round(candidate.estimated_duration_minutes || 60)),
   };
 
   return {

@@ -1,9 +1,13 @@
 import { TimelineEventV3 } from '../lib/types';
+import type { TimelineRow } from '../../timeline-operation-api';
 import { KeyedStoreV2Like } from './keyed_store_adapter';
 import { timestampMillis } from '../lib/timeline-time';
 
 export const TIMELINE_EVENTS_NAMESPACE = 'timeline-events-v3';
-const KEY_PREFIX = 'evt:';
+const PAGE_SIZE = 64;
+const MAX_SEARCH_ROWS = 4096;
+const MAX_CONFLICT_RETRIES = 16;
+const MINUTE = 60_000;
 
 export interface QueryEventsOptions {
   fromIso?: string;
@@ -20,193 +24,236 @@ export interface RecentWindowSnapshot {
   activeEvents: TimelineEventV3[];
 }
 
+type SceneMode = 'interrupt' | 'append' | 'insert_micro_task' | 'rebuild' | 'implicit' | 'generated';
+
+interface CommitResult {
+  written: boolean;
+  reason?: string;
+  existing?: TimelineEventV3;
+  event?: TimelineEventV3;
+  truncatedEventId?: string;
+}
+
 function parseInstantMs(value: string): number {
   const direct = Date.parse(value);
-  if (Number.isFinite(direct)) return direct;
-  return timestampMillis(value);
+  return Number.isFinite(direct) ? direct : timestampMillis(value);
 }
 
 export function makeTimelineEventKey(event: Pick<TimelineEventV3, 'timestamp' | 'event_id'>): string {
-  const ms = parseInstantMs(event.timestamp);
-  const isoUtc = Number.isFinite(ms) ? new Date(ms).toISOString() : new Date(0).toISOString();
-  return `${KEY_PREFIX}${isoUtc}:${event.event_id}`;
+  return 'evt:' + new Date(parseInstantMs(event.timestamp)).toISOString() + ':' + event.event_id;
 }
 
 export function isEventActiveAt(event: TimelineEventV3, nowMs: number): boolean {
-  if (event.status === 'truncated' || event.status === 'completed') return false;
-  const startMs = parseInstantMs(event.timestamp);
-  if (Number.isNaN(startMs)) return false;
-  const elapsedMin = (nowMs - startMs) / 60_000;
-  // Never treat future events as currently active.
-  if (elapsedMin < 0) return false;
-  const duration = Math.max(1, Number(event.estimated_duration_minutes) || 60);
-  return elapsedMin < duration;
+  if (event.status !== 'active') return false;
+  const elapsed = nowMs - parseInstantMs(event.timestamp);
+  return elapsed >= 0 && elapsed < Math.max(1, event.estimated_duration_minutes) * MINUTE;
+}
+
+function isMacro(event: TimelineEventV3, threshold: number): boolean {
+  return !event.parent_event_tag && event.estimated_duration_minutes > threshold;
+}
+
+function truncated(event: TimelineEventV3, endedAt: string): TimelineEventV3 {
+  const elapsed = parseInstantMs(endedAt) - parseInstantMs(event.timestamp);
+  if (!Number.isFinite(elapsed) || elapsed < 0) throw new Error('Invalid timeline interval');
+  return {
+    ...event,
+    status: 'truncated',
+    ended_at: endedAt,
+    estimated_duration_minutes: Math.min(event.estimated_duration_minutes, Math.max(1, Math.round(elapsed / MINUTE))),
+  };
+}
+
+export function searchableText(event: TimelineEventV3): string {
+  return [
+    event.location, event.city, event.action, event.appearance, event.emotion_primary, event.emotion_secondary,
+    event.environment_mood, event.parent_event_phase, ...(event.location_props || []),
+  ].filter(Boolean).join(' ').toLowerCase();
 }
 
 export class TimelineEventStore {
-  constructor(private readonly store: KeyedStoreV2Like<TimelineEventV3>) {}
+  constructor(
+    private readonly store: KeyedStoreV2Like<TimelineRow>,
+    private readonly partition = 'test:',
+    private readonly macroThreshold = 120,
+  ) {}
 
-  async putEvent(event: TimelineEventV3): Promise<string> {
-    const key = makeTimelineEventKey(event);
-    await this.store.register(key, event);
-    return key;
+  private async *scan(fromMs?: number, toMs?: number, maxRows = Infinity): AsyncGenerator<TimelineEventV3> {
+    const prefix = this.partition + 'evt:';
+    const start = fromMs === undefined ? prefix : prefix + new Date(fromMs).toISOString();
+    let end = toMs === undefined ? prefix + '~' : prefix + new Date(toMs + 1).toISOString();
+    if (!this.store.entriesInKeyRange) throw new Error('Timeline requires entriesInKeyRange');
+    while (maxRows > 0 && end > start) {
+      const limit = Math.min(PAGE_SIZE, maxRows);
+      const rows = await this.store.entriesInKeyRange({
+        keyStartInclusive: start, keyEndExclusive: end, order: 'desc', limit,
+      });
+      for (const row of rows) {
+        if (row.key < start || row.key >= end || typeof row.value !== 'object') {
+          throw new Error('Out-of-range timeline row');
+        }
+        end = row.key;
+        yield row.value;
+      }
+      if (rows.length < limit) break;
+      maxRows -= rows.length;
+    }
   }
 
-  async listAllEvents(): Promise<TimelineEventV3[]> {
-    const rows = await this.store.entries();
-    return rows
-      .filter((row) => row.key.startsWith(KEY_PREFIX))
-      .map((row) => row.value)
-      .sort((a, b) => parseInstantMs(a.timestamp) - parseInstantMs(b.timestamp));
+  // Only bounded historical recall scans a partition. Daily/active reads always
+  // pass timestamp bounds. ID reads use the index written in the same transaction.
+  historicalEvents(throughIso?: string): AsyncGenerator<TimelineEventV3> {
+    return this.scan(undefined, throughIso ? parseInstantMs(throughIso) : undefined, MAX_SEARCH_ROWS);
   }
 
   async getEventById(eventId: string): Promise<TimelineEventV3 | null> {
-    const all = await this.listAllEvents();
-    return all.find((e) => e.event_id === eventId) || null;
+    if (!eventId || eventId.length > 256) return null;
+    const key = await this.store.lookup(this.partition + 'id:' + eventId);
+    if (typeof key !== 'string' || !key.startsWith(this.partition + 'evt:')) return null;
+    const event = await this.store.lookup(key);
+    return typeof event === 'object' && event.event_id === eventId ? event : null;
   }
 
   async queryEvents(options: QueryEventsOptions = {}): Promise<TimelineEventV3[]> {
-    const limit = Math.max(1, options.limit ?? 20);
-    const fromMs = options.fromIso ? parseInstantMs(options.fromIso) : Number.NEGATIVE_INFINITY;
-    const toMs = options.toIso ? parseInstantMs(options.toIso) : Number.POSITIVE_INFINITY;
-    const kw = options.keyword?.trim().toLowerCase() || '';
-
-    let events: TimelineEventV3[];
-    if (
-      typeof this.store.entriesInKeyRange === 'function'
-      && Number.isFinite(fromMs)
-      && Number.isFinite(toMs)
-      && toMs >= fromMs
-    ) {
-      try {
-        const rows = await this.store.entriesInKeyRange({
-          keyStartInclusive: `${KEY_PREFIX}${new Date(fromMs).toISOString()}`,
-          keyEndExclusive: `${KEY_PREFIX}${new Date(toMs + 1000).toISOString()}`,
-          limit: Math.max(limit * 5, 200),
-          order: 'desc',
-        });
-        events = rows.map((row) => row.value);
-      } catch {
-        events = (await this.listAllEvents()).reverse().filter((event) => {
-          const t = parseInstantMs(event.timestamp);
-          return t >= fromMs && t <= toMs;
-        });
-      }
-    } else {
-      events = (await this.listAllEvents()).reverse().filter((event) => {
-        const t = parseInstantMs(event.timestamp);
-        return t >= fromMs && t <= toMs;
-      });
+    const limit = Math.min(MAX_SEARCH_ROWS, Math.max(1, options.limit ?? 20));
+    const from = options.fromIso ? parseInstantMs(options.fromIso) : undefined;
+    const to = options.toIso ? parseInstantMs(options.toIso) : undefined;
+    const keyword = options.keyword?.trim().toLowerCase();
+    const hits: TimelineEventV3[] = [];
+    for await (const event of this.scan(from, to, MAX_SEARCH_ROWS)) {
+      if (!keyword || searchableText(event).includes(keyword)) hits.push(event);
+      if (hits.length >= limit) break;
     }
-
-    if (kw) {
-      events = events.filter((event) => {
-        const hay = [
-          event.location,
-          event.city,
-          event.action,
-          event.appearance,
-          event.emotion_primary,
-          event.emotion_secondary,
-          event.environment_mood,
-          event.parent_event_phase,
-          ...(event.location_props || []),
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase();
-        return hay.includes(kw);
-      });
-    }
-
-    return events.slice(0, limit);
+    return hits;
   }
 
-  async listDayEvents(localDate: string): Promise<TimelineEventV3[]> {
-    const all = await this.listAllEvents();
-    return all.filter((event) => event.local_date === localDate);
+  async listDayEvents(localDate: string, throughIso?: string): Promise<TimelineEventV3[]> {
+    // Include both date-line extremes, then compare the persisted civil date.
+    const midnight = Date.parse(localDate + 'T00:00:00Z');
+    const upper = Math.min(midnight + 38 * 3_600_000, throughIso ? parseInstantMs(throughIso) : Infinity);
+    const events: TimelineEventV3[] = [];
+    for await (const event of this.scan(midnight - 14 * 3_600_000, upper)) {
+      if (event.local_date === localDate) events.push(event);
+    }
+    return events.reverse();
   }
 
   async listRecentWindow(
-    nowIso: string,
-    lookbackHours = 72,
-    macroLookbackDays = 7,
-    macroThresholdMinutes = 120,
+    nowIso: string, lookbackHours = 72, macroLookbackDays = 7, macroThresholdMinutes = this.macroThreshold,
   ): Promise<RecentWindowSnapshot> {
     const nowMs = parseInstantMs(nowIso);
-    const effectiveLookbackMs = Math.max(lookbackHours * 3_600_000, macroLookbackDays * 86_400_000);
-    const fromIso = new Date(nowMs - effectiveLookbackMs).toISOString();
-    const toIso = new Date(nowMs).toISOString();
-
-    const windowEventsDesc = await this.queryEvents({ fromIso, toIso, limit: 200 });
-    const windowEventsAsc = [...windowEventsDesc].reverse();
-
-    const recentCutoffMs = nowMs - lookbackHours * 3_600_000;
-    const recentEvents = windowEventsAsc.filter((e) => {
-      const t = parseInstantMs(e.timestamp);
-      return t >= recentCutoffMs && t <= nowMs;
-    });
-
-    const activeEvents = windowEventsDesc.filter((e) => isEventActiveAt(e, nowMs));
-
-    const activeMacro = activeEvents.find(
-      (e) => !e.parent_event_tag && e.estimated_duration_minutes > macroThresholdMinutes,
-    ) || null;
-
-    const activeInstant = activeEvents.find(
-      (e) => Boolean(e.parent_event_tag) || e.estimated_duration_minutes <= macroThresholdMinutes,
-    ) || null;
-
+    const recentCutoff = nowMs - lookbackHours * 3_600_000;
+    const start = Math.min(recentCutoff, nowMs - macroLookbackDays * 86_400_000);
+    const activeEvents: TimelineEventV3[] = [];
+    const recentEvents: TimelineEventV3[] = [];
+    for await (const event of this.scan(start, nowMs)) {
+      if (recentEvents.length < 200 && parseInstantMs(event.timestamp) >= recentCutoff) recentEvents.push(event);
+      if (isEventActiveAt(event, nowMs)) activeEvents.push(event);
+    }
     return {
-      nowIso,
-      activeInstant,
-      activeMacro,
-      recentEvents,
-      activeEvents,
+      nowIso, activeEvents, recentEvents: recentEvents.reverse(),
+      activeMacro: activeEvents.find((e) => isMacro(e, macroThresholdMinutes)) ?? null,
+      activeInstant: activeEvents.find((e) => !isMacro(e, macroThresholdMinutes)) ?? null,
     };
+  }
+
+  private async mutate<T>(plan: () => Promise<{ changes: TimelineEventV3[]; result: T }>): Promise<T> {
+    if (!this.store.createOperation) throw new Error('Timeline requires atomic state operations');
+    const operation = this.store.createOperation([this.store], {
+      moduleName: 'timeline-operation-api.js', exportName: 'executeTimelineCommit',
+    });
+    const partition = this.partition;
+    for (let attempt = 0; attempt < MAX_CONFLICT_RETRIES; attempt++) {
+      const revision = await this.store.lookup(partition + 'revision') ?? 0;
+      if (typeof revision !== 'number') throw new Error('Invalid timeline revision');
+      const { changes, result } = await plan();
+      if (!changes.length) return result;
+      const receipt = await operation.execute({
+        type: 'commit',
+        input: { partition, revision, changes: changes.map(event => ({ key: partition + makeTimelineEventKey(event), event })) },
+      }, { writeStores: [0] });
+      if (receipt.value) return result;
+      // Only a confirmed revision conflict is retryable. Never replay unknown outcomes.
+    }
+    throw new Error('Timeline write contention persisted after retries');
+  }
+
+  async putEvent(event: TimelineEventV3): Promise<string> {
+    return this.mutate(async () => ({ changes: [event], result: this.partition + makeTimelineEventKey(event) }));
   }
 
   async truncateEvent(eventId: string, endedAtIso: string): Promise<{ truncated: boolean; event?: TimelineEventV3 }> {
-    const existing = await this.getEventById(eventId);
-    if (!existing) return { truncated: false };
-    const startMs = parseInstantMs(existing.timestamp);
-    const endMs = parseInstantMs(endedAtIso);
-    if (Number.isNaN(startMs) || Number.isNaN(endMs)) {
-      return { truncated: false };
-    }
-    const elapsedMinutes = Math.max(1, Math.round((endMs - startMs) / 60_000));
-    const updated: TimelineEventV3 = {
-      ...existing,
-      estimated_duration_minutes: Math.min(existing.estimated_duration_minutes, elapsedMinutes),
-      status: 'truncated',
-      ended_at: endedAtIso,
-    };
-    await this.putEvent(updated);
-    return { truncated: true, event: updated };
+    return this.mutate<{ truncated: boolean; event?: TimelineEventV3 }>(async () => {
+      const existing = await this.getEventById(eventId);
+      if (!existing || !isEventActiveAt(existing, parseInstantMs(endedAtIso))) {
+        return { changes: [], result: { truncated: false } };
+      }
+      const event = truncated(existing, endedAtIso);
+      return { changes: [event], result: { truncated: true, event } };
+    });
   }
 
-  async appendWithDedupe(
+  private async findDuplicate(event: TimelineEventV3, minutes: number): Promise<TimelineEventV3 | undefined> {
+    const start = parseInstantMs(event.timestamp);
+    for await (const row of this.scan(start - minutes * MINUTE, start + MINUTE)) {
+      if (row.fingerprint === event.fingerprint || (row.location === event.location && row.action === event.action)) {
+        return row;
+      }
+    }
+    return undefined;
+  }
+
+  async appendWithDedupe(event: TimelineEventV3, dedupeWindowMinutes = 120): Promise<CommitResult> {
+    return this.commitScene(event, 'generated', event.timestamp, dedupeWindowMinutes);
+  }
+
+  async commitScene(
     event: TimelineEventV3,
-    dedupeWindowMinutes = 120,
-  ): Promise<{ written: boolean; reason?: string; existing?: TimelineEventV3; event?: TimelineEventV3 }> {
-    const eventMs = parseInstantMs(event.timestamp);
-    const fromIso = new Date(eventMs - dedupeWindowMinutes * 60_000).toISOString();
-    const toIso = new Date(eventMs + 60_000).toISOString();
-    const nearby = await this.queryEvents({ fromIso, toIso, limit: 50 });
+    mode: SceneMode,
+    nowIso: string,
+    dedupeMinutes = 120,
+    observedInstantId?: string | null,
+  ): Promise<CommitResult> {
+    const start = parseInstantMs(event.timestamp);
+    const now = parseInstantMs(nowIso);
+    const isDerived = mode === 'implicit' || mode === 'generated';
+    return this.mutate<CommitResult>(async () => {
+      if (isDerived) {
+        const existing = await this.findDuplicate(event, dedupeMinutes);
+        if (existing) return { changes: [], result: { written: false, reason: 'duplicate_recent_event', existing } };
+      }
 
-    const duplicate = nearby.find(
-      (existing) =>
-        existing.fingerprint === event.fingerprint
-        || (existing.location === event.location && existing.action === event.action),
-    );
-    if (duplicate) {
-      return { written: false, reason: 'duplicate_recent_event', existing: duplicate };
-    }
-    await this.putEvent(event);
-    return { written: true, event };
-  }
+      // A reply or a planner may finish after a newer turn has already committed.
+      // End the older insertion at its successor, never the other way around.
+      const macro = isMacro(event, this.macroThreshold);
+      let successor: TimelineEventV3 | undefined;
+      const end = start + event.estimated_duration_minutes * MINUTE;
+      for await (const later of this.scan(start + 1, Math.min(end - 1, start + 7 * 86_400_000))) {
+        if (isMacro(later, this.macroThreshold) === macro) successor = later;
+      }
+      const inserted = successor ? truncated(event, successor.timestamp) : event;
+      const changes = [inserted];
+      const result: CommitResult = { written: true, event: inserted };
+      if (!isEventActiveAt(inserted, now)) return { changes, result };
 
-  async clear(): Promise<void> {
-    await this.store.clear();
+      const window = await this.listRecentWindow(nowIso);
+      if (isDerived && observedInstantId !== undefined && window.activeInstant &&
+          window.activeInstant.event_id !== observedInstantId &&
+          parseInstantMs(window.activeInstant.timestamp) >= start) {
+        return { changes: [], result: { written: false, existing: window.activeInstant, reason: 'newer_scene' } };
+      }
+      if (event.parent_event_tag && window.activeMacro?.event_id !== event.parent_event_tag) {
+        throw new Error('Macro event no longer active');
+      }
+      for (const previous of window.activeEvents) {
+        if (parseInstantMs(previous.timestamp) > start || previous.event_id === event.event_id) continue;
+        const previousMacro = isMacro(previous, this.macroThreshold);
+        const replaceMacro = macro || mode === 'rebuild' || (mode === 'interrupt' && !window.activeInstant);
+        if (previousMacro && !replaceMacro) continue;
+        changes.push(truncated(previous, event.timestamp));
+        result.truncatedEventId ??= previous.event_id;
+      }
+      return { changes, result };
+    });
   }
 }

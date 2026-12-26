@@ -64,6 +64,20 @@ describe('parsePersonaProfileMarkdown', () => {
     expect(parsed.parse_warnings).toEqual([]);
   });
 
+  it('parses nested YAML lists, rejects reserved keys and discards unfinished blocks', () => {
+    const parsed = parsePersonaProfileMarkdown([
+      '## constructor', '- ignored: text',
+      '## Meta', '- __proto__: [bad]', '- home_city: Shanghai',
+      '## Soul', '```yaml', 'values:', '  - kindness', '  - quiet', '```',
+      '```yaml', 'temperament: partial',
+    ].join('\n'));
+    expect(Object.keys(parsed.sections)).toEqual(['meta', 'soul']);
+    expect(parsed.sections.meta).toEqual({ home_city: 'Shanghai' });
+    expect(parsed.sections.soul).toEqual({ values: ['kindness', 'quiet'] });
+    expect(parsed.parse_warnings).toHaveLength(2);
+    expect(parsed.parse_warnings).toContainEqual(expect.stringContaining('unclosed YAML block'));
+  });
+
   it('reports malformed non-empty lines as parse warnings', () => {
     const parsed = parsePersonaProfileMarkdown([
       '# PERSONA_PROFILE',

@@ -1,3 +1,4 @@
+import { emptyPersonaContract } from '../persona/persona_contract';
 import { createDefaultEngagementState, ResolvedProactiveGreetingConfig } from './engagement_state';
 import { shouldSendProactiveGreeting } from './should_send_proactive_greeting';
 import { TimelineEventV3 } from '../lib/types';
@@ -20,6 +21,25 @@ function makeConfig(overrides: Partial<ResolvedProactiveGreetingConfig> = {}): R
 describe('shouldSendProactiveGreeting v3 (TC-11.1 ~ TC-11.4)', () => {
   const daytime = new Date('2026-12-25T07:00:00Z'); // 15:00 Asia/Shanghai
   const night = new Date('2026-12-25T15:00:00Z');   // 23:00 Asia/Shanghai
+
+  it.each([
+    { start: 'invalid', end: '21:30', timezone: 'Asia/Shanghai' },
+    { start: '09:00', end: '27:00', timezone: 'Asia/Shanghai' },
+    { start: '00:00', end: '24:00', timezone: 'Invalid/City' },
+    { start: '24:00', end: '21:30', timezone: 'Asia/Shanghai' },
+  ])('keeps quiet if the local window cannot be verified %j', activeHours => {
+    const state = { ...createDefaultEngagementState('UTC'), last_user_message_at: '2026-12-23T01:00:00Z' };
+    const decision = shouldSendProactiveGreeting(state, daytime, makeConfig({ activeHours }));
+    expect(decision).toMatchObject({ ok: false, reason_code: 'quiet_hours' });
+  });
+
+  it('supports overnight windows and treats their end as exclusive', () => {
+    const state = { ...createDefaultEngagementState('UTC'), last_user_message_at: '2026-12-23T01:00:00Z' };
+    const config = makeConfig({ activeHours: { start: '22:00', end: '07:00', timezone: 'UTC' } });
+    expect(shouldSendProactiveGreeting(state, new Date('2026-12-24T22:00:00Z'), config).ok).toBe(true);
+    expect(shouldSendProactiveGreeting(state, new Date('2026-12-25T00:00:00Z'), config).ok).toBe(true);
+    expect(shouldSendProactiveGreeting(state, daytime, config).reason_code).toBe('quiet_hours');
+  });
 
   it('enforces disabled, quiet_hours, idle threshold, 24h throttle, and 72h unanswered penalty', () => {
     const base = {
@@ -69,8 +89,7 @@ describe('shouldSendProactiveGreeting v3 (TC-11.1 ~ TC-11.4)', () => {
     expect(res.reason_code).toBe('timeline_busy_or_sleeping');
   });
 
-  it('respects persona sleep window and closeness_preference scaling (HER-2)', async () => {
-    const { emptyPersonaContract } = await import('../persona/persona_contract');
+  it('respects persona sleep window and closeness_preference scaling (HER-2)', () => {
     const nightOwl = emptyPersonaContract();
     nightOwl.identity.home_timezone = 'Asia/Shanghai';
     nightOwl.world_rhythm_constraints = { sleep: { start: '02:00', end: '10:30' } };

@@ -1,8 +1,10 @@
-const path = require('path');
+const path = require('node:path');
 
-/** @type {import('ts-jest').JestConfigWithTsJest} */
+/** @type {import('jest').Config} */
 module.exports = {
-  preset: 'ts-jest',
+  transform: {
+    '^.+\\.ts$': '<rootDir>/scripts/jest-transform.cjs',
+  },
   testEnvironment: 'node',
   testMatch: ['**/src/**/*.test.ts'],
   watchman: false,

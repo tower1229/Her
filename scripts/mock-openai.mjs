@@ -1,0 +1,130 @@
+import http from 'node:http';
+import { setTimeout as pause } from 'node:timers/promises';
+
+function modelText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map(part => typeof part === 'string' ? part : part?.text || '').join('\n');
+}
+
+async function reply(body) {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const sys = messages.filter((m) => m.role === 'system' || m.role === 'developer').map((m) => modelText(m.content)).join('\n');
+  const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+  const rawUserText = modelText(lastUser?.content);
+  const cleanUserText = rawUserText.replace(/\[TIMELINE_V3_CONTEXT\][\s\S]*?\[\/TIMELINE_V3_CONTEXT\]/g, '').trim();
+  const isExtractor = sys.includes('background Timeline v3 lived-fact extractor');
+
+  let content = '现在在家中书房看书。';
+  let toolCalls = null;
+  if (isExtractor) {
+    await pause(500); // Verify non-blocking agent_end
+    content = rawUserText.includes('阳台')
+      ? JSON.stringify({
+          has_new_event: true,
+          event: {
+            location: '家中阳台',
+            city: '上海',
+            action: '泡了一壶乌龙茶，吹了会儿风',
+            activity_mode: 'leisure',
+            appearance: '浅色针织家居服',
+            emotion_primary: '惬意',
+            lighting_hint: '暖橙色落日逆光',
+            location_props: ['茶壶'],
+            estimated_duration_minutes: 45,
+          },
+        })
+      : JSON.stringify({ has_new_event: false });
+  } else if (messages.at(-1)?.role === 'tool') {
+    content = '好呀，我换件外套陪你去楼下公园散步。';
+  } else if (cleanUserText.includes('陪我出去散步')) {
+    content = '';
+    toolCalls = [{
+      id: `call_t_${Date.now()}`,
+      type: 'function',
+      function: {
+        name: 'timeline_transition',
+        arguments: JSON.stringify({
+          location: '楼下公园',
+          action: '陪用户散步',
+          activityMode: 'exercise',
+          appearance: '轻便外套和运动鞋',
+          estimatedDurationMinutes: 30,
+          mode: 'interrupt',
+        }),
+      },
+    }];
+  } else if (cleanUserText.includes('刚忙完去干嘛了')) {
+    content = '刚去阳台泡了壶乌龙茶，吹了会儿风，整个人放松了不少。';
+  }
+
+  return {
+    content, toolCalls,
+    request: {
+      kind: isExtractor ? 'extractor' : 'main',
+      systemText: sys,
+      rawUserText,
+      responseFormat: body.response_format ?? null,
+      toolCalls: toolCalls?.map(t => t.function.name) ?? [],
+    },
+  };
+}
+
+function sendCompletion(res, body, { content, toolCalls }, id) {
+  const common = { id, created: Math.floor(Date.now() / 1000), model: body.model || 'mock-main' };
+  const message = toolCalls ? { role: 'assistant', content: null, tool_calls: toolCalls } : { role: 'assistant', content };
+  const finish = toolCalls ? 'tool_calls' : 'stop';
+  if (body.stream) {
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+    const chunk = (delta, reason) => {
+      const choices = [{ index: 0, delta, finish_reason: reason }];
+      res.write('data: ' + JSON.stringify({ ...common, object: 'chat.completion.chunk', choices }) + '\n\n');
+    };
+    if (toolCalls) message.tool_calls = toolCalls.map((call, index) => ({ index, ...call }));
+    chunk(message, null);
+    chunk({}, finish);
+    res.end('data: [DONE]\n\n');
+  } else {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      ...common, object: 'chat.completion', choices: [{ index: 0, message, finish_reason: finish }],
+    }));
+  }
+}
+
+export async function startMockOpenAiServer() {
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    if (req.method !== 'POST' || !req.url?.includes('/chat/completions')) {
+      res.writeHead(404).end();
+      return;
+    }
+    try {
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > 4 * 1024 * 1024) return res.writeHead(413).end();
+        chunks.push(chunk);
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const response = await reply(body);
+      requests.push(response.request);
+      sendCompletion(res, body, response, 'cmpl-' + requests.length);
+    } catch {
+      res.writeHead(400).end('Invalid mock request');
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  return {
+    baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1',
+    requests,
+    close: () => new Promise(resolve => {
+      server.close(resolve);
+      server.closeAllConnections();
+    }),
+  };
+}
