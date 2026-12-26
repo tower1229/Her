@@ -1,227 +1,284 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
-import { timelineTransition, TimelineTransitionDependencies } from './timeline_transition';
+import { createInMemoryKeyedStoreV2 } from '../storage/keyed_store_adapter';
+import { TimelineEventStore } from '../storage/timeline_event_store';
+import { TimelineEventV3 } from '../lib/types';
+import { emptyPersonaContract } from '../persona/persona_contract';
+import { timelineTransition } from './timeline_transition';
+import { LlmJsonClient } from '../runtime/llm_json_client';
 
-function makeBaseDeps(overrides?: Partial<TimelineTransitionDependencies>): TimelineTransitionDependencies {
-  return {
-    currentTime: async () => ({ now: '2026-03-24T10:00:00+08:00', timezone: 'Asia/Shanghai' }),
-    personaContext: async () => ({ contract: {}, available_sources: [], should_constrain_generation: false } as any),
-    sessionsHistory: async () => [],
-    memoryGet: async () => '',
-    writeEpisode: async () => ({ success: true, written_at: '2026-03-24T10:00:01+08:00', idempotency_key: 'foo', outcome: 'appended' }),
-    memoryFilePath: () => 'memory/2026-03-24.md',
-    planTransition: async () => ({
-      summary: 'Take a shower',
-      estimated_duration_minutes: 30,
-      started_at: '2026-03-24T10:00:00+08:00',
-      interruption_handling: 'interrupt' as const,
-      requires_persona_update: false,
-      initial_phase: {
-        location: '家里的浴室',
-        action: '洗澡',
-        emotionTags: ['清爽'],
-        appearance: '裸着',
-        internalMonologue: '水温正好',
-      },
-    }),
-    ...overrides,
-  };
-}
-
-describe('timelineTransition', () => {
-  it('executes an interrupt transition and writes canon', async () => {
-    const deps = makeBaseDeps();
-    const result = await timelineTransition({ directive: '去洗澡' }, deps);
-
-    expect(result.ok).toBe(true);
-    expect(result.transition?.summary).toBe('Take a shower');
-    expect(result.transition?.estimated_duration_minutes).toBe(30);
-    expect(result.canon_write?.success).toBe(true);
-    expect(result.notes).toContain('Event interrupt execution recorded.');
-  });
-
-  it('rejects the transition if the planner returns reject', async () => {
-    const deps = makeBaseDeps({
-      planTransition: async () => ({
-        summary: 'Cannot take a shower',
-        estimated_duration_minutes: 0,
-        started_at: '2026-03-24T10:00:00+08:00',
-        interruption_handling: 'reject' as const,
-        reject_reason: 'You are currently shopping in a mall.',
-        requires_persona_update: false,
-        initial_phase: { location: '', action: '', emotionTags: [], appearance: '', internalMonologue: '' },
-      }),
+describe('timelineTransition v3 (TC-08)', () => {
+  it('commits structured transition with ZERO LLM calls and truncates prior active event (TC-08.1 & TC-08.5)', async () => {
+    const store = new TimelineEventStore(createInMemoryKeyedStoreV2<TimelineEventV3>());
+    await store.putEvent({
+      schema_version: '3.0',
+      event_id: 'evt-study-1',
+      timestamp: '2026-12-25T14:00:00+08:00',
+      local_date: '2026-12-25',
+      timezone: 'Asia/Shanghai',
+      location: '家中书房',
+      action: '看小说',
+      activity_mode: 'leisure',
+      appearance: '浅色家居服',
+      emotion_primary: '平静',
+      estimated_duration_minutes: 120,
+      status: 'active',
+      source: 'async_agent_end',
+      confidence: 0.9,
+      fingerprint: 'fp-study',
     });
 
-    const result = await timelineTransition({ directive: '去洗澡' }, deps);
-
-    expect(result.ok).toBe(false);
-    expect(result.notes[0]).toContain('rejected');
-    expect(result.notes[0]).toContain('You are currently shopping in a mall.');
-    expect(result.transition).toBeUndefined();
-    expect(result.canon_write).toBeUndefined();
-  });
-
-  it('writes a micro-task with parent event tracking', async () => {
-    const deps = makeBaseDeps({
-      planTransition: async () => ({
-        summary: 'Try street food',
-        estimated_duration_minutes: 10,
-        started_at: '2026-03-24T15:30:00+08:00',
-        interruption_handling: 'insert_micro_task' as const,
-        requires_persona_update: false,
-        initial_phase: {
-          location: '街边小摊',
-          action: '尝尝烤串',
-          emotionTags: ['开心', '好奇'],
-          appearance: '休闲装搭配运动鞋',
-          internalMonologue: '闻起来好香，先来一串试试',
-        },
-      }),
-    });
-
-    const writeEpisodeSpy = jest.fn(async () => ({
-      success: true as const,
-      written_at: '2026-03-24T15:30:01+08:00',
-      idempotency_key: 'bar',
-      outcome: 'appended' as const,
-    }));
-    deps.writeEpisode = writeEpisodeSpy;
-
-    const result = await timelineTransition({ directive: '去尝尝路边烤串' }, deps);
-
-    expect(result.ok).toBe(true);
-    expect(result.notes).toContain('Event transition execution recorded.');
-  });
-
-  it('returns error when directive is empty', async () => {
-    const deps = makeBaseDeps();
-    const result = await timelineTransition({ directive: '' }, deps);
-
-    expect(result.ok).toBe(false);
-    expect(result.notes[0]).toContain('requires a directive');
-  });
-
-  it('returns error when planTransition dependency is missing', async () => {
-    const deps = makeBaseDeps({ planTransition: undefined });
-    const result = await timelineTransition({ directive: '去洗澡' }, deps);
-
-    expect(result.ok).toBe(false);
-    expect(result.notes[0]).toContain('planner dependency missing');
-  });
-
-  it('sets requires_persona_update when plan indicates a life change', async () => {
-    const deps = makeBaseDeps({
-      planTransition: async () => ({
-        summary: 'Move to Dali',
-        estimated_duration_minutes: 2880,
-        started_at: '2026-03-24T08:00:00+08:00',
-        interruption_handling: 'interrupt' as const,
-        requires_persona_update: true,
-        persona_update_data: { new_city: 'Dali' },
-        initial_phase: {
-          location: '高铁站',
-          action: '带着行李出发前往大理',
-          emotionTags: ['期待', '忐忑'],
-          appearance: '休闲旅行装',
-          internalMonologue: '新生活要开始了',
-        },
-      }),
-    });
-
-    const result = await timelineTransition({ directive: '搬去大理' }, deps);
-
-    expect(result.ok).toBe(true);
-    expect(result.transition?.requires_persona_update).toBe(true);
-    expect(result.transition?.persona_update_data).toEqual({ new_city: 'Dali' });
-  });
-
-  it('computes expected_end_at using wall-clock minute math', async () => {
-    const deps = makeBaseDeps({
-      planTransition: async () => ({
-        summary: 'Move',
-        estimated_duration_minutes: 2880,
-        started_at: '2026-04-01T13:46:42+08:00',
-        interruption_handling: 'interrupt' as const,
-        requires_persona_update: false,
-        initial_phase: {
-          location: 'home',
-          action: 'packing',
-          emotionTags: ['busy'],
-          appearance: 'casual',
-          internalMonologue: 'start',
-        },
-      }),
-    });
-    const result = await timelineTransition({ directive: '搬家' }, deps);
-    expect(result.transition?.expected_end_at).toBe('2026-04-03T13:46:42+08:00');
-  });
-
-  it('passes sameBucketExemptEventIds when interrupting an active episode in the same half-hour bucket', async () => {
-    const tempFile = path.join(__dirname, '2026-04-01.md');
-    const canon = [
-      '### [13:39:00]',
-      '',
-      '- Timestamp: 2026-04-01 13:39:00+08:00',
-      '- Location: streets',
-      '- Action: jogging',
-      '- Emotion_Tags: [calm]',
-      '- Appearance: sport',
-      '- Estimated_Duration: 120',
-      '- Event_Id: evt-same-bucket-parent',
-      '',
-    ].join('\n');
-    fs.writeFileSync(tempFile, canon, 'utf8');
-    const writeSpy = jest.fn(async () => ({
-      success: true as const,
-      written_at: '2026-04-01T13:46:01+08:00',
-      outcome: 'appended' as const,
-    }));
-    const deps = makeBaseDeps({
-      currentTime: async () => ({ now: '2026-04-01T13:46:00+08:00', timezone: 'Asia/Shanghai' }),
-      memoryGet: async (date: string) => (date === '2026-04-01' ? canon : ''),
-      memoryFilePath: (date: string) => (date === '2026-04-01' ? tempFile : path.join(__dirname, 'missing-memory.md')),
-      writeEpisode: writeSpy as any,
-      planTransition: async () => ({
-        summary: 'Pack',
-        estimated_duration_minutes: 60,
-        started_at: '2026-04-01T13:46:00+08:00',
-        interruption_handling: 'interrupt' as const,
-        requires_persona_update: false,
-        initial_phase: {
-          location: 'home',
-          action: 'packing',
-          emotionTags: ['busy'],
-          appearance: 'casual',
-          internalMonologue: 'ok',
-        },
-      }),
-    });
+    const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'her-trans-'));
     try {
-      const result = await timelineTransition({ directive: '回家收拾' }, deps);
-      expect(result.ok).toBe(true);
-      expect(writeSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ sameBucketExemptEventIds: ['evt-same-bucket-parent'] }),
+      const first = await timelineTransition(
+        {
+          location: '楼下公园',
+          action: '陪用户散步',
+          activityMode: 'exercise',
+          appearance: '轻便外套和运动鞋',
+          estimatedDurationMinutes: 30,
+          mode: 'interrupt',
+        },
+        {
+          store,
+          workspaceDir,
+          currentTime: async () => ({ now: '2026-12-25T14:20:00+08:00', timezone: 'Asia/Shanghai' }),
+          personaContext: async () => ({ contract: emptyPersonaContract(), should_constrain_generation: false }),
+        },
       );
+
+      expect(first.ok).toBe(true);
+      expect(first.llm_calls).toBe(0);
+      expect(first.transition?.truncated_event_id).toBe('evt-study-1');
+      const oldEvent = await store.getEventById('evt-study-1');
+      expect(oldEvent?.status).toBe('truncated');
+      expect(oldEvent?.estimated_duration_minutes).toBe(20);
+
+      // Consecutive transition within 5 minutes succeeds without bucket conflicts (TC-08.5)
+      const second = await timelineTransition(
+        {
+          location: '街角咖啡馆',
+          action: '买热拿铁',
+          activityMode: 'leisure',
+          estimatedDurationMinutes: 20,
+          mode: 'interrupt',
+        },
+        {
+          store,
+          workspaceDir,
+          currentTime: async () => ({ now: '2026-12-25T14:25:00+08:00', timezone: 'Asia/Shanghai' }),
+          personaContext: async () => ({ contract: emptyPersonaContract(), should_constrain_generation: false }),
+        },
+      );
+      expect(second.ok).toBe(true);
+      expect(second.transition?.truncated_event_id).toBe(first.transition?.event_id);
     } finally {
-      if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
+      fs.rmSync(workspaceDir, { recursive: true, force: true });
     }
   });
 
-  it('returns canon_write error metadata when writeEpisode fails', async () => {
-    const deps = makeBaseDeps({
-      writeEpisode: async () => ({
-        success: false as const,
-        written_at: '',
-        outcome: 'conflict' as const,
-        error_code: 'CONFLICT_EXISTS' as const,
-        error: 'A different episode already occupies the same timeline bucket.',
-      }),
+  it('inserts micro-task inside active macro event without truncating parent (TC-08.3)', async () => {
+    const store = new TimelineEventStore(createInMemoryKeyedStoreV2<TimelineEventV3>());
+    await store.putEvent({
+      schema_version: '3.0',
+      event_id: 'evt-travel-parent',
+      timestamp: '2026-12-25T08:00:00+08:00',
+      local_date: '2026-12-25',
+      timezone: 'Asia/Shanghai',
+      location: '大理古城',
+      action: '一日游',
+      activity_mode: 'leisure',
+      appearance: '风衣牛仔裤',
+      emotion_primary: '开心',
+      estimated_duration_minutes: 600,
+      status: 'active',
+      source: 'explicit_transition',
+      confidence: 0.95,
+      fingerprint: 'fp-travel',
     });
-    const result = await timelineTransition({ directive: 'x' }, deps);
-    expect(result.ok).toBe(false);
-    expect(result.notes.some((n) => n.includes('Canon write failed'))).toBe(true);
-    expect(result.canon_write?.error_code).toBe('CONFLICT_EXISTS');
-    expect(result.canon_write?.error).toContain('bucket');
+
+    const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'her-micro-'));
+    try {
+      const res = await timelineTransition(
+        {
+          location: '古城小吃街',
+          action: '买烤乳扇',
+          activityMode: 'meal',
+          estimatedDurationMinutes: 15,
+          mode: 'insert_micro_task',
+        },
+        {
+          store,
+          workspaceDir,
+          currentTime: async () => ({ now: '2026-12-25T13:00:00+08:00', timezone: 'Asia/Shanghai' }),
+          personaContext: async () => ({ contract: emptyPersonaContract(), should_constrain_generation: false }),
+        },
+      );
+      expect(res.ok).toBe(true);
+      expect(res.transition?.parent_event_tag).toBe('evt-travel-parent');
+      expect(res.transition?.truncated_event_id).toBeNull();
+      const parent = await store.getEventById('evt-travel-parent');
+      expect(parent?.status).toBe('active');
+    } finally {
+      fs.rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects physically impossible natural-language directive via single llm.complete (TC-08.2 & TC-08.4)', async () => {
+    const store = new TimelineEventStore(createInMemoryKeyedStoreV2<TimelineEventV3>());
+    const llmClient: LlmJsonClient = {
+      completeJson: jest.fn(async () => ({
+        ok: true as const,
+        mode: 'direct' as const,
+        rawText: '{}',
+        data: {
+          interruption_handling: 'reject',
+          reject_reason: '不能瞬移到月球',
+          summary: '',
+          location: '',
+          action: '',
+        } as never,
+      })),
+    };
+    const res = await timelineTransition(
+      { directive: '立刻瞬移去月球散步' },
+      {
+        store,
+        llmClient,
+        workspaceDir: os.tmpdir(),
+        currentTime: async () => ({ now: '2026-12-25T14:00:00+08:00', timezone: 'Asia/Shanghai' }),
+        personaContext: async () => ({ contract: emptyPersonaContract(), should_constrain_generation: false }),
+      },
+    );
+    expect(res.ok).toBe(false);
+    expect(res.llm_calls).toBe(1);
+    expect(res.notes[0]).toContain('不能瞬移到月球');
+  });
+
+  it('commits natural-language directive via single llm.complete and emits standardized after_tool_call_v2 persona_effect for Zhuang-Yan (TC-08.2 & TC-10.3)', async () => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'her-trans-zy-'));
+    const workspaceDir = path.join(temp, 'workspace');
+    try {
+      fs.mkdirSync(workspaceDir, { recursive: true });
+      const { PERSONA_EFFECT_PROTOCOL, computePatchDigest } = await import('../persona/persona_effect_exchange');
+      const patch = { type: 'relocation' as const, city: 'Hangzhou' };
+      const expectedDigest = computePatchDigest(patch);
+
+      const store = new TimelineEventStore(createInMemoryKeyedStoreV2<TimelineEventV3>());
+      const llmClient: LlmJsonClient = {
+        completeJson: jest.fn(async () => ({
+          ok: true as const,
+          mode: 'direct' as const,
+          rawText: '{}',
+          data: {
+            interruption_handling: 'append',
+            summary: '搬到杭州新家',
+            location: '杭州西湖区新公寓',
+            city: 'Hangzhou',
+            action: '正式搬家入住杭州',
+            activity_mode: 'transition',
+            appearance: '轻便卫衣',
+            emotion_primary: '期待',
+            estimated_duration_minutes: 180,
+            persona_patch: patch,
+          } as never,
+        })),
+      };
+
+      const res = await timelineTransition(
+        { directive: '我决定正式搬到杭州长住了' },
+        {
+          store,
+          llmClient,
+          workspaceDir,
+          agentId: 'main',
+          currentTime: async () => ({ now: '2026-12-25T15:00:00+08:00', timezone: 'Asia/Shanghai' }),
+          personaContext: async () => ({ contract: emptyPersonaContract(), should_constrain_generation: false }),
+        },
+      );
+
+      expect(res.ok).toBe(true);
+      expect(res.llm_calls).toBe(1);
+      expect(res.transition?.requires_persona_update).toBe(true);
+      expect(res.transition?.persona_patch).toEqual(patch);
+      expect(res.transition?.persona_patch_digest).toBe(expectedDigest);
+      expect(res.transition?.persona_effect).toEqual({
+        protocol: PERSONA_EFFECT_PROTOCOL,
+        transition_event_id: res.transition?.event_id,
+        patch,
+        patch_digest: expectedDigest,
+        workspace_dir: path.resolve(workspaceDir),
+        agent_id: 'main',
+      });
+      expect(fs.existsSync(path.join(workspaceDir, '.timeline-effects'))).toBe(false);
+      expect(fs.existsSync(path.join(workspaceDir, 'memory'))).toBe(false);
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('fails cleanly on missing inputs or missing llmClient, and preserves prior active event atomicity when guard blocks transition', async () => {
+    const store = new TimelineEventStore(createInMemoryKeyedStoreV2<TimelineEventV3>());
+    await store.putEvent({
+      schema_version: '3.0',
+      event_id: 'evt-sleep-prior',
+      timestamp: '2026-12-25T01:30:00+08:00',
+      local_date: '2026-12-25',
+      timezone: 'Asia/Shanghai',
+      location: '卧室',
+      action: '睡觉',
+      activity_mode: 'sleep',
+      appearance: '睡衣',
+      emotion_primary: '平静',
+      estimated_duration_minutes: 420,
+      status: 'active',
+      source: 'explicit_transition',
+      confidence: 0.9,
+      fingerprint: 'fp-sleep-prior',
+    });
+
+    const missingInput = await timelineTransition(
+      {},
+      {
+        store,
+        workspaceDir: os.tmpdir(),
+        currentTime: async () => ({ now: '2026-12-25T02:00:00+08:00', timezone: 'Asia/Shanghai' }),
+        personaContext: async () => ({ contract: emptyPersonaContract(), should_constrain_generation: false }),
+      },
+    );
+    expect(missingInput.ok).toBe(false);
+    expect(missingInput.notes[0]).toContain('requires either');
+
+    const noLlmDirective = await timelineTransition(
+      { directive: '去喝咖啡' },
+      {
+        store,
+        workspaceDir: os.tmpdir(),
+        currentTime: async () => ({ now: '2026-12-25T14:00:00+08:00', timezone: 'Asia/Shanghai' }),
+        personaContext: async () => ({ contract: emptyPersonaContract(), should_constrain_generation: false }),
+      },
+    );
+    expect(noLlmDirective.ok).toBe(false);
+    expect(noLlmDirective.notes[0]).toContain('LLM client unavailable');
+
+    // Guard blocks exercise at 02:00 and MUST NOT truncate the prior active event
+    const guardBlocked = await timelineTransition(
+      {
+        location: '健身房',
+        action: '高强度力量训练',
+        activityMode: 'exercise',
+        mode: 'interrupt',
+      },
+      {
+        store,
+        workspaceDir: os.tmpdir(),
+        currentTime: async () => ({ now: '2026-12-25T02:00:00+08:00', timezone: 'Asia/Shanghai' }),
+        personaContext: async () => ({ contract: emptyPersonaContract(), should_constrain_generation: false }),
+      },
+    );
+    expect(guardBlocked.ok).toBe(false);
+    expect(guardBlocked.notes[0]).toContain('Transition blocked by guard');
+    expect((await store.getEventById('evt-sleep-prior'))?.status).toBe('active');
   });
 });

@@ -9,7 +9,6 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const homeDir = os.homedir();
 const defaultExtensionDir = path.join(homeDir, '.openclaw', 'extensions', 'stella-timeline-plugin');
 const defaultWorkspaceDir = path.join(homeDir, '.openclaw', 'workspace');
-const defaultWorkspaceSkillDir = path.join(defaultWorkspaceDir, 'skills', 'timeline');
 const defaultConfigPath = path.join(homeDir, '.openclaw', 'openclaw.json');
 
 function readJson(filePath) {
@@ -69,7 +68,17 @@ function shouldExclude(relativePath) {
   const normalized = relativePath.split(path.sep).join('/');
   if (!normalized) return false;
   const topLevel = normalized.split('/')[0];
-  return topLevel === '.git' || topLevel === 'node_modules';
+  if (
+    topLevel === '.git'
+    || topLevel === 'node_modules'
+    || topLevel === '.jest-cache'
+    || topLevel === '.timeline-cache'
+    || topLevel === 'coverage'
+    || topLevel === 'memory'
+  ) {
+    return true;
+  }
+  return normalized === 'scripts/.cache' || normalized.startsWith('scripts/.cache/');
 }
 
 function copyTree(sourceDir, targetDir) {
@@ -141,7 +150,7 @@ function printHelp() {
     'Usage: npm run sync:local-openclaw -- [--no-build] [--no-backup] [--workspace <dir>] [--extension-dir <dir>]',
     '',
     'Builds the plugin, syncs it into the local WSL OpenClaw extension directory,',
-    'updates the workspace timeline-skill skill and SOUL/AGENTS contracts, and tightens permissions.',
+    'updates the workspace timeline-skill, runs v3 workspace setup for openclaw.json, and tightens permissions.',
   ].join('\n'));
 }
 
@@ -151,7 +160,8 @@ function parseArgs(argv) {
     backup: true,
     extensionDir: defaultExtensionDir,
     workspaceDir: defaultWorkspaceDir,
-    configPath: defaultConfigPath, // retained for CLI compatibility; install records live in OpenClaw's sqlite registry, not openclaw.json
+    configPath: defaultConfigPath,
+    explicitConfigPath: false,
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -174,6 +184,7 @@ function parseArgs(argv) {
     }
     if (arg === '--config') {
       options.configPath = path.resolve(argv[++index] || '');
+      options.explicitConfigPath = true;
       continue;
     }
     if (arg === '--help' || arg === '-h') {
@@ -202,7 +213,11 @@ function main() {
 
   copyTree(repoRoot, options.extensionDir);
   syncWorkspaceSkill(options.extensionDir, workspaceSkillDir);
-  run(process.execPath, ['scripts/setup-openclaw-workspace.mjs', '--workspace', options.workspaceDir, '--with-heartbeat']);
+  const setupArgs = ['scripts/setup-openclaw-workspace.mjs', '--workspace', options.workspaceDir];
+  if (options.explicitConfigPath) {
+    setupArgs.push('--openclaw-config', options.configPath);
+  }
+  run(process.execPath, setupArgs);
   applySafePermissions(options.extensionDir, 0o700);
   applySafePermissions(workspaceSkillDir, 0o700);
 

@@ -19,11 +19,11 @@ const TOP_LEVEL_KEYS = new Set([
   'constraints',
 ]);
 const SECTION_KEYS: Record<string, Set<string>> = {
-  identity: new Set(['home_city', 'home_country', 'home_timezone', 'living_style', 'base_environment', 'common_zones', 'routine_context']),
-  soul: new Set(['temperament', 'emotional_style', 'social_style', 'cognitive_style', 'values']),
+  identity: new Set(['home_city', 'home_country', 'home_timezone', 'living_style', 'occupation_style', 'base_environment', 'common_zones', 'routine_context']),
+  soul: new Set(['temperament', 'emotional_style', 'social_style', 'cognitive_style', 'aesthetic_bias', 'closeness_preference', 'values']),
   memory: new Set(['long_term_habits', 'long_term_preferences', 'durable_commitments', 'recurring_patterns', 'important_non_temporal_facts']),
   rhythm: new Set(['weekday_bias', 'weekend_bias', 'morning_bias', 'afternoon_bias', 'evening_bias', 'late_night_bias']),
-  appearance: new Set(['default_home_style', 'default_outing_style', 'default_exercise_style', 'change_triggers', 'non_triggers', 'style_constraints']),
+  appearance: new Set(['default_home_style', 'default_outing_style', 'default_exercise_style', 'appearance_priority', 'change_triggers', 'non_triggers', 'style_constraints']),
   scene: new Set(['plausible_locations', 'plausible_activities', 'rare_but_possible_scenes', 'implausible_or_rare_locations', 'implausible_or_rare_activities']),
   constraints: new Set(['must', 'should', 'avoid']),
 };
@@ -88,6 +88,7 @@ function validateObjectShape(contract: PersonaContractV1, issues: string[]): voi
   checkText('identity.home_country', contract.identity.home_country, issues);
   checkText('identity.home_timezone', contract.identity.home_timezone, issues);
   checkText('identity.living_style', contract.identity.living_style, issues);
+  checkText('identity.occupation_style', contract.identity.occupation_style, issues);
   checkText('identity.base_environment', contract.identity.base_environment, issues);
   checkList('identity.common_zones', contract.identity.common_zones, issues);
   checkList('identity.routine_context', contract.identity.routine_context, issues);
@@ -96,6 +97,15 @@ function validateObjectShape(contract: PersonaContractV1, issues: string[]): voi
   checkText('soul.emotional_style', contract.soul.emotional_style, issues);
   checkText('soul.social_style', contract.soul.social_style, issues);
   checkText('soul.cognitive_style', contract.soul.cognitive_style, issues);
+  checkText('soul.aesthetic_bias', contract.soul.aesthetic_bias, issues);
+  if (
+    contract.soul.closeness_preference !== undefined
+    && contract.soul.closeness_preference !== 'reserved'
+    && contract.soul.closeness_preference !== 'respectful'
+    && contract.soul.closeness_preference !== 'proactive'
+  ) {
+    issues.push('soul.closeness_preference must be one of "reserved", "respectful", or "proactive" when present.');
+  }
   checkList('soul.values', contract.soul.values, issues);
 
   checkList('memory.long_term_habits', contract.memory.long_term_habits, issues);
@@ -114,6 +124,7 @@ function validateObjectShape(contract: PersonaContractV1, issues: string[]): voi
   checkText('appearance.default_home_style', contract.appearance.default_home_style, issues);
   checkText('appearance.default_outing_style', contract.appearance.default_outing_style, issues);
   checkText('appearance.default_exercise_style', contract.appearance.default_exercise_style, issues);
+  checkText('appearance.appearance_priority', contract.appearance.appearance_priority, issues);
   checkList('appearance.change_triggers', contract.appearance.change_triggers, issues);
   checkList('appearance.non_triggers', contract.appearance.non_triggers, issues);
   checkList('appearance.style_constraints', contract.appearance.style_constraints, issues);
@@ -230,6 +241,7 @@ export function normalizeCandidatePersonaContract(value: unknown): PersonaContra
       home_country: typeof identity.home_country === 'string' ? identity.home_country.trim() : undefined,
       home_timezone: typeof identity.home_timezone === 'string' ? identity.home_timezone.trim() : undefined,
       living_style: typeof identity.living_style === 'string' ? identity.living_style.trim() : undefined,
+      occupation_style: typeof identity.occupation_style === 'string' ? identity.occupation_style.trim() : undefined,
       base_environment: typeof identity.base_environment === 'string' ? identity.base_environment.trim() : undefined,
       common_zones: asStringList(identity.common_zones),
       routine_context: asStringList(identity.routine_context),
@@ -239,6 +251,12 @@ export function normalizeCandidatePersonaContract(value: unknown): PersonaContra
       emotional_style: typeof soul.emotional_style === 'string' ? soul.emotional_style.trim() : undefined,
       social_style: typeof soul.social_style === 'string' ? soul.social_style.trim() : undefined,
       cognitive_style: typeof soul.cognitive_style === 'string' ? soul.cognitive_style.trim() : undefined,
+      aesthetic_bias: typeof soul.aesthetic_bias === 'string' ? soul.aesthetic_bias.trim() : undefined,
+      closeness_preference:
+        typeof soul.closeness_preference === 'string'
+        && ['reserved', 'respectful', 'proactive'].includes(soul.closeness_preference.trim().toLowerCase())
+          ? (soul.closeness_preference.trim().toLowerCase() as 'reserved' | 'respectful' | 'proactive')
+          : undefined,
       values: asStringList(soul.values),
     },
     memory: {
@@ -260,6 +278,7 @@ export function normalizeCandidatePersonaContract(value: unknown): PersonaContra
       default_home_style: typeof appearance.default_home_style === 'string' ? appearance.default_home_style.trim() : undefined,
       default_outing_style: typeof appearance.default_outing_style === 'string' ? appearance.default_outing_style.trim() : undefined,
       default_exercise_style: typeof appearance.default_exercise_style === 'string' ? appearance.default_exercise_style.trim() : undefined,
+      appearance_priority: typeof appearance.appearance_priority === 'string' ? appearance.appearance_priority.trim() : undefined,
       change_triggers: asStringList(appearance.change_triggers),
       non_triggers: asStringList(appearance.non_triggers),
       style_constraints: asStringList(appearance.style_constraints),

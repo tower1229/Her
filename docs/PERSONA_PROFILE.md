@@ -1,26 +1,22 @@
-# PERSONA_PROFILE.md Specification
+# PERSONA_PROFILE.md Specification (v3.0)
 
-> Status: current
-> Audience: persona skill maintainers, Timeline maintainers
-> Goal: define the preferred structured persona source that maps directly into Timeline's canonical `PersonaContractV1`.
+> Status: current (aligned with `Zhuang-Yan` `persona-plugin` v2.0.0 & `Her` v3.0)
+> Goal: define the structured persona source parsed directly into Timeline's canonical `PersonaContractV1`.
 
-## 1. Purpose
+---
 
-`persona/PERSONA_PROFILE.md` is the preferred stable persona input for Timeline.
+## 1. Purpose & Discovery Order
 
-It exists so Timeline can consume one structured description of:
+`persona/PERSONA_PROFILE.md` is the primary stable persona source for Timeline. It describes durable traits, habits, rhythm, and scene constraints—never timestamped daily events.
 
-- who this character is
-- what kind of life rhythm they tend to have
-- which scenes and constraints are plausible for them
+Discovery order (exclusive):
+1. `persona/PERSONA_PROFILE.md` — parsed deterministically with zero LLM calls, memoized by `(mtimeMs, size)`.
+2. Legacy `SOUL.md` / `MEMORY.md` / `IDENTITY.md` — extracted via `api.runtime.llm.complete` (only outside hot prompt hooks) and cached in OpenClaw `openKeyedStoreV2` (`timeline-persona-cache-v3`).
+3. Empty default contract.
 
-`PERSONA_PROFILE.md` is not a timeline fact store.
+---
 
-It must never be used as evidence that a specific event happened at a specific time.
-
-## 2. Runtime Contract Boundary
-
-Timeline now consumes a single canonical internal contract:
+## 2. Canonical `PersonaContractV1`
 
 ```ts
 interface PersonaContractV1 {
@@ -30,6 +26,7 @@ interface PersonaContractV1 {
     home_country?: string;
     home_timezone?: string;
     living_style?: string;
+    occupation_style?: string;
     base_environment?: string;
     common_zones: string[];
     routine_context: string[];
@@ -39,6 +36,8 @@ interface PersonaContractV1 {
     emotional_style?: string;
     social_style?: string;
     cognitive_style?: string;
+    aesthetic_bias?: string;
+    closeness_preference?: 'reserved' | 'respectful' | 'proactive';
     values: string[];
   };
   memory: {
@@ -60,6 +59,7 @@ interface PersonaContractV1 {
     default_home_style?: string;
     default_outing_style?: string;
     default_exercise_style?: string;
+    appearance_priority?: string;
     change_triggers: string[];
     non_triggers: string[];
     style_constraints: string[];
@@ -76,258 +76,79 @@ interface PersonaContractV1 {
     should: string[];
     avoid: string[];
   };
+  world_rhythm_constraints?: Record<
+    string,
+    { start: string; end: string } | { ranges: { start: string; end: string }[] }
+  >;
+  rich?: {
+    persona_id?: string;
+    primary_language?: string;
+    display_name?: string;
+    age?: string;
+    gender?: string;
+    mbti?: string;
+    life_stage?: string;
+    mobility_radius?: string;
+    aesthetic_bias?: string;
+    appearance_priority?: string;
+  };
 }
 ```
 
-When `persona/PERSONA_PROFILE.md` exists, Timeline parses it directly into this contract and ignores legacy persona files for runtime persona loading.
+---
 
-When `PERSONA_PROFILE.md` does not exist, Timeline falls back to cached LLM extraction from legacy `SOUL.md`, `MEMORY.md`, and `IDENTITY.md`.
+## 3. Managed Profile Fields (Zhuang-Yan Integration)
 
-## 3. Authoring Principles
+When managed by `Zhuang-Yan` (`persona-plugin`), `PERSONA_PROFILE.md` also includes managed metadata under `## Meta`:
+- `revision`: monotonically increasing integer used for optimistic concurrency during Zhuang-Yan v2.0 controlled evolution (`after_tool_call` / `persona.effect.*`).
+- `contract_digest` / `profile_digest`: integrity anchors maintained exclusively by `persona-plugin`.
 
-The file should be:
+Supported patchable domains updated via `timeline_transition` → `Zhuang-Yan v2.0` `after_tool_call` (`after_tool_call_v2`, see [tri-component-contract-v2.md](./tri-component-contract-v2.md)):
+- `relocation`: `## Meta` → `home_city` / `home_country` / `home_timezone` (also projected to `IDENTITY.md`)
+- `career_change`: `## Identity` → `occupation_style`
+- `durable_rhythm_change`: `## Daily Rhythm Tendencies` → `world_rhythm_constraints` JSON object (overriding default `sleep` / `breakfast` / `lunch` / `dinner` / `work_or_study` / `exercise` / `errands` / `nightlife` windows in `world_rhythm.ts`)
+- `appearance_style_shift`: `## Appearance Tendencies` (`default_home_style` / `default_outing_style` / `default_exercise_style` / `style_constraints`) & `## Soul` (`aesthetic_bias`)
+- `living_environment_change`: `## Identity` (`base_environment` / `common_zones`) & `## Scene Anchors` (`plausible_locations`)
+- `durable_habit_change`: `## Stable Memory` (`long_term_habits` / `durable_commitments` / `important_non_temporal_facts`) & `## Scene Anchors` (`plausible_activities`)
 
-- deterministic to parse
-- easy for persona skill to generate
-- easy for humans to inspect
-- aligned with the fields Timeline actually consumes
+---
 
-Do:
-
-- prefer atomic bullets or the supported fenced YAML subset
-- keep wording stable and non-temporal
-- express durable traits, habits, scene anchors, and constraints
-
-Do not:
-
-- write daily-log style events
-- encode current-time conclusions
-- encode yesterday/today/last night claims
-- hide key semantics inside long prose paragraphs
-
-## 4. File Discovery And Selection
-
-Timeline resolves persona sources in this order:
-
-1. `persona/PERSONA_PROFILE.md`
-2. legacy `SOUL.md` / `MEMORY.md` / `IDENTITY.md`
-3. empty/default contract
-
-Source selection is exclusive:
-
-- if `PERSONA_PROFILE.md` exists, it wins
-- otherwise legacy extraction is used
-- runtime does not merge profile and legacy sources
-
-## 5. Supported Format
-
-`persona/PERSONA_PROFILE.md` is a Markdown document with fixed top-level sections.
-
-Supported section encodings:
-
-- simple bullets
-- fenced YAML blocks using simple scalar keys and list values
-
-Recommended top-level sections:
-
-- `# PERSONA_PROFILE`
-- `## Meta`
-- `## Identity`
-- `## Soul`
-- `## Stable Memory`
-- `## Daily Rhythm Tendencies`
-- `## Appearance Tendencies`
-- `## Scene Anchors`
-- `## Constraint Rules`
-
-Recommended scalar syntax:
-
-```md
-- home_city: Shanghai
-- living_style: home-centered
-```
-
-Recommended list syntax:
-
-```md
-- common_zones: [home study, bookstore, gym]
-```
-
-Recommended YAML syntax:
-
-````md
-## Appearance Tendencies
-
-```yaml
-default_home_style: loose knitwear
-default_outing_style: clean casual
-change_triggers:
-  - exercise
-  - shower
-non_triggers:
-  - quick convenience-store run
-```
-````
-
-Current parser support for fenced YAML is intentionally narrow:
-
-- flat scalar fields
-- inline lists such as `[a, b]`
-- simple block lists under one key
-
-Do not rely on advanced YAML features such as nested maps, anchors, tags, or multiline folded scalars.
-
-## 6. Section Mapping
-
-### 6.1 Meta
-
-Purpose:
-
-- schema compatibility
-- home geography anchor
-- timezone anchor
-
-Common fields:
-
-- `schema_version`
-- `home_city`
-- `home_country`
-- `home_timezone`
-
-### 6.2 Identity
-
-Maps primarily into `contract.identity`.
-
-Recommended fields:
-
-- `living_style`
-- `base_environment`
-- `common_zones`
-- `routine_context`
-
-### 6.3 Soul
-
-Maps primarily into `contract.soul`.
-
-Recommended fields:
-
-- `temperament`
-- `emotional_style`
-- `social_style`
-- `cognitive_style`
-- `values`
-
-### 6.4 Stable Memory
-
-Maps primarily into `contract.memory`.
-
-Recommended fields:
-
-- `long_term_habits`
-- `long_term_preferences`
-- `durable_commitments`
-- `recurring_patterns`
-- `important_non_temporal_facts`
-
-### 6.5 Daily Rhythm Tendencies
-
-Maps into `contract.rhythm`.
-
-Recommended fields:
-
-- `weekday_bias`
-- `weekend_bias`
-- `morning_bias`
-- `afternoon_bias`
-- `evening_bias`
-- `late_night_bias`
-
-### 6.6 Appearance Tendencies
-
-Maps into `contract.appearance`.
-
-Recommended fields:
-
-- `default_home_style`
-- `default_outing_style`
-- `default_exercise_style`
-- `change_triggers`
-- `non_triggers`
-- `style_constraints`
-
-### 6.7 Scene Anchors
-
-Maps into `contract.scene`.
-
-Recommended fields:
-
-- `plausible_locations`
-- `plausible_activities`
-- `rare_but_possible_scenes`
-- `implausible_or_rare_locations`
-- `implausible_or_rare_activities`
-
-### 6.8 Constraint Rules
-
-Maps into `contract.constraints`.
-
-Recommended fields:
-
-- `must`
-- `should`
-- `avoid`
-
-## 7. Example
+## 4. Minimal Example
 
 ```md
 # PERSONA_PROFILE
 
 ## Meta
 - schema_version: 1.0
+- revision: 1
 - home_city: Shanghai
 - home_country: China
 - home_timezone: Asia/Shanghai
 
 ## Identity
 - living_style: home-centered
-- base_environment: quiet urban apartment
+- occupation_style: Independent editor
 - common_zones: [home study, nearby bookstore, neighborhood gym]
-- routine_context: [works from home often, prefers quiet evenings]
 
 ## Soul
 - temperament: reflective
 - emotional_style: gentle but steady
-- social_style: selective and warm
-- values: [sincerity, calm, follow-through]
-
-## Stable Memory
-- long_term_habits: [journaling at night, making simple breakfasts]
-- long_term_preferences: [quiet cafes, evening walks]
-- recurring_patterns: [slower weekend mornings]
+- values: [sincerity, calm]
 
 ## Daily Rhythm Tendencies
-- weekday_bias: [starts focused, stays mostly indoors]
-- weekend_bias: [wakes later, may go out in the afternoon]
+- weekday_bias: [focused mornings, quiet evenings]
+- weekend_bias: [slower mornings, afternoon outings]
+- world_rhythm_constraints: {"sleep":{"start":"00:30","end":"08:30"}}
 
 ## Appearance Tendencies
-- default_home_style: loose homewear
+- default_home_style: loose knitwear
 - default_outing_style: clean casual layers
-- change_triggers: [exercise, shower]
-- non_triggers: [brief downstairs errand]
+- change_triggers: [exercise, bath, sleep, formal_outing]
 
 ## Scene Anchors
-- plausible_locations: [home study, cafe, bookstore, gym]
-- plausible_activities: [working quietly, reading, stretching, grocery run]
-- implausible_or_rare_activities: [nightclub hopping]
+- plausible_locations: [home study, cafe, bookstore, park]
+- plausible_activities: [reading, walking, organizing notes]
 
 ## Constraint Rules
-- avoid: [claiming spontaneous late-night party scenes without other evidence]
+- avoid: [claiming spontaneous late-night party scenes without evidence]
 ```
-
-## 8. Legacy Compatibility
-
-Legacy `SOUL.md`, `MEMORY.md`, and `IDENTITY.md` remain supported only as a fallback source.
-
-Timeline may extract a `PersonaContractV1` from them through a cached LLM extraction step, but this path is transitional and lower fidelity than a real `PERSONA_PROFILE.md`.
-
-If you maintain a persona skill, prefer emitting `persona/PERSONA_PROFILE.md` directly.

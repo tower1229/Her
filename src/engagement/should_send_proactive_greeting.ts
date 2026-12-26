@@ -1,7 +1,9 @@
+import { TimelineEventV3 } from '../lib/types';
+import { PersonaContractV1 } from '../persona/persona_contract';
 import {
   EngagementDecisionSummary,
-  EngagementStateV1,
-  ResolvedHeartbeatActiveHours,
+  EngagementStateV3,
+  ResolvedActiveHours,
   ResolvedProactiveGreetingConfig,
 } from './engagement_state';
 
@@ -14,15 +16,18 @@ export type IdleCheckinReasonCode =
   | 'opted_out'
   | 'penalty_threshold_not_reached'
   | 'pending_send_inflight'
-  | 'multi_contact_workspace';
+  | 'multi_contact_workspace'
+  | 'timeline_busy_or_sleeping';
 
-export type IdleCheckinDecision = {
+export interface IdleCheckinDecision {
   ok: boolean;
   reason_code: IdleCheckinReasonCode;
   idle_hours: number;
   local_time: string;
   rule_snapshot: Record<string, unknown>;
-};
+}
+
+const DO_NOT_DISTURB_ACTIVITY_MODES = new Set(['sleep', 'bath']);
 
 function hoursSince(earlierIso: string | null, now: Date): number | null {
   if (!earlierIso) return null;
@@ -32,18 +37,45 @@ function hoursSince(earlierIso: string | null, now: Date): number | null {
 }
 
 function resolveTimeZone(
-  state: EngagementStateV1,
+  state: EngagementStateV3,
   config: ResolvedProactiveGreetingConfig,
-  activeHours?: ResolvedHeartbeatActiveHours,
+  persona?: PersonaContractV1 | null,
 ): string {
-  const preferred = activeHours?.timezone;
+  const personaTz = persona?.identity.home_timezone?.trim();
+  const preferred = config.activeHours.timezone;
   if (!preferred || preferred === 'user') {
-    return state.user_timezone || config.userTimezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    return personaTz || state.user_timezone || config.userTimezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   }
   if (preferred === 'local') {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    return personaTz || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   }
   return preferred;
+}
+
+function isWithinSleepWindow(
+  localMinutes: number | null,
+  persona?: PersonaContractV1 | null,
+): boolean {
+  if (localMinutes === null) return false;
+  const sleep = persona?.world_rhythm_constraints?.sleep;
+  if (!sleep) return false;
+  const ranges = 'ranges' in sleep ? sleep.ranges : [sleep];
+  return ranges.some((range) => isWithinActiveHours(localMinutes, { start: range.start, end: range.end }));
+}
+
+function resolveClosenessMultipliers(persona?: PersonaContractV1 | null): {
+  idleMultiplier: number;
+  intervalMultiplier: number;
+  closeness: string;
+} {
+  const pref = persona?.soul.closeness_preference;
+  if (pref === 'proactive') {
+    return { idleMultiplier: 0.75, intervalMultiplier: 0.85, closeness: 'proactive' };
+  }
+  if (pref === 'reserved') {
+    return { idleMultiplier: 1.5, intervalMultiplier: 1.5, closeness: 'reserved' };
+  }
+  return { idleMultiplier: 1, intervalMultiplier: 1, closeness: pref || 'respectful' };
 }
 
 function resolveLocalClock(now: Date, timeZone: string): { label: string; minutes: number | null } {
@@ -64,7 +96,7 @@ function resolveLocalClock(now: Date, timeZone: string): { label: string; minute
       minutes: hour * 60 + minute,
     };
   } catch {
-    return resolveLocalClock(now, Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
+    return resolveLocalClock(now, 'UTC');
   }
 }
 
@@ -74,17 +106,12 @@ function parseClockToMinutes(raw?: string): number | null {
   if (!match) return null;
   const hours = Number(match[1]);
   const minutes = Number(match[2]);
-  if (!Number.isFinite(hours) || !Number.isFinite(minutes)) return null;
   if (hours === 24 && minutes === 0) return 1_440;
   if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
   return hours * 60 + minutes;
 }
 
-function isWithinActiveHours(
-  localMinutes: number | null,
-  activeHours?: ResolvedHeartbeatActiveHours,
-): boolean {
-  if (!activeHours?.start || !activeHours?.end) return true;
+function isWithinActiveHours(localMinutes: number | null, activeHours: ResolvedActiveHours): boolean {
   if (localMinutes === null) return true;
   const start = parseClockToMinutes(activeHours.start);
   const end = parseClockToMinutes(activeHours.end);
@@ -104,41 +131,50 @@ function buildDecision(
   return {
     ok,
     reason_code: reasonCode,
-    idle_hours: idleHours,
+    idle_hours: Number(idleHours.toFixed(2)),
     local_time: localTime,
     rule_snapshot: snapshot,
   };
 }
 
 export function shouldSendProactiveGreeting(
-  state: EngagementStateV1,
+  state: EngagementStateV3,
   now: Date,
   config: ResolvedProactiveGreetingConfig,
+  activeTimelineEvent?: TimelineEventV3 | null,
+  persona?: PersonaContractV1 | null,
 ): IdleCheckinDecision {
-  const timeZone = resolveTimeZone(state, config, config.activeHours);
+  const timeZone = resolveTimeZone(state, config, persona);
   const localClock = resolveLocalClock(now, timeZone);
   const idleHours = hoursSince(state.last_user_message_at, now) ?? 0;
-  const sinceLastCheckin = hoursSince(state.last_proactive_checkin_at, now);
-  const penaltyThresholdHours = state.unanswered_proactive_count >= config.unansweredPenaltyThreshold
-    ? config.unansweredPenaltyIdleHours
-    : config.idleThresholdHours;
+  const hoursSinceCheckin = hoursSince(state.last_proactive_checkin_at, now);
+  const penaltyActive = state.unanswered_proactive_count >= config.unansweredPenaltyThreshold;
+  const { idleMultiplier, intervalMultiplier, closeness } = resolveClosenessMultipliers(persona);
+  const baseIdleHours = penaltyActive ? config.unansweredPenaltyIdleHours : config.idleThresholdHours;
+  const requiredIdleHours = Number(Math.max(4, baseIdleHours * idleMultiplier).toFixed(2));
+  const requiredMinIntervalHours = Number((config.minHoursBetweenCheckins * intervalMultiplier).toFixed(2));
 
-  const snapshot: Record<string, unknown> = {
-    configured_enabled: config.enabled,
-    pending_proactive_send: state.pending_proactive_send,
-    local_time: localClock.label,
-    time_zone: timeZone,
-    idle_threshold_hours: config.idleThresholdHours,
-    effective_idle_threshold_hours: penaltyThresholdHours,
-    min_hours_between_checkins: config.minHoursBetweenCheckins,
-    unanswered_proactive_count: state.unanswered_proactive_count,
-    contact_scope_status: state.contact_scope_status,
+  const snapshot = {
+    enabled: config.enabled,
+    timeZone,
+    localTime: localClock.label,
+    activeHours: config.activeHours,
+    idleHours: Number(idleHours.toFixed(2)),
+    requiredIdleHours,
+    requiredMinIntervalHours,
+    closenessPreference: closeness,
+    unansweredCount: state.unanswered_proactive_count,
+    hoursSinceCheckin: hoursSinceCheckin === null ? null : Number(hoursSinceCheckin.toFixed(2)),
+    activeActivityMode: activeTimelineEvent?.activity_mode || null,
   };
 
   if (!config.enabled) {
     return buildDecision(false, 'disabled', idleHours, localClock.label, snapshot);
   }
-  if (state.contact_scope_status === 'conflict') {
+  if (state.proactive_opt_out) {
+    return buildDecision(false, 'opted_out', idleHours, localClock.label, snapshot);
+  }
+  if (config.singleUserGuard && state.contact_scope_status === 'conflict') {
     return buildDecision(false, 'multi_contact_workspace', idleHours, localClock.label, snapshot);
   }
   if (state.pending_proactive_send) {
@@ -147,33 +183,37 @@ export function shouldSendProactiveGreeting(
   if (!state.last_user_message_at) {
     return buildDecision(false, 'missing_last_user_message', idleHours, localClock.label, snapshot);
   }
-  if (state.proactive_opt_out) {
-    return buildDecision(false, 'opted_out', idleHours, localClock.label, snapshot);
+  if (isWithinSleepWindow(localClock.minutes, persona)) {
+    return buildDecision(false, 'quiet_hours', idleHours, localClock.label, snapshot);
   }
   if (!isWithinActiveHours(localClock.minutes, config.activeHours)) {
     return buildDecision(false, 'quiet_hours', idleHours, localClock.label, snapshot);
   }
-  if (state.unanswered_proactive_count >= config.unansweredPenaltyThreshold && idleHours < config.unansweredPenaltyIdleHours) {
-    return buildDecision(false, 'penalty_threshold_not_reached', idleHours, localClock.label, snapshot);
+  if (activeTimelineEvent && DO_NOT_DISTURB_ACTIVITY_MODES.has(activeTimelineEvent.activity_mode)) {
+    return buildDecision(false, 'timeline_busy_or_sleeping', idleHours, localClock.label, snapshot);
   }
-  if (idleHours < config.idleThresholdHours) {
+  if (hoursSinceCheckin !== null && hoursSinceCheckin < requiredMinIntervalHours) {
     return buildDecision(false, 'min_interval_not_reached', idleHours, localClock.label, snapshot);
   }
-  if (sinceLastCheckin !== null && sinceLastCheckin < config.minHoursBetweenCheckins) {
-    return buildDecision(false, 'min_interval_not_reached', idleHours, localClock.label, snapshot);
+  if (idleHours < requiredIdleHours) {
+    return buildDecision(
+      false,
+      penaltyActive ? 'penalty_threshold_not_reached' : 'min_interval_not_reached',
+      idleHours,
+      localClock.label,
+      snapshot,
+    );
   }
+
   return buildDecision(true, 'allowed', idleHours, localClock.label, snapshot);
 }
 
-export function toDecisionSummary(
-  decision: IdleCheckinDecision,
-  now: Date,
-): EngagementDecisionSummary {
+export function toDecisionSummary(decision: IdleCheckinDecision, now: Date): EngagementDecisionSummary {
   return {
     ts: now.toISOString(),
     ok: decision.ok,
     reason_code: decision.reason_code,
-    idle_hours: Number(decision.idle_hours.toFixed(3)),
+    idle_hours: decision.idle_hours,
     local_time: decision.local_time,
     rule_snapshot: decision.rule_snapshot,
   };

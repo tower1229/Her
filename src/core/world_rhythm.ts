@@ -1,10 +1,16 @@
 import { getHoliday } from '../lib/holidays';
-import { inferCountryFromOffset, inferHemisphere } from '../lib/country';
+import { resolveCountryCodeFromPersona, resolveHemisphereFromPersona } from '../lib/country';
 import { formatDate, parseTimestampParts, TimestampParts, dayOfWeek } from '../lib/time-utils';
 import { ActivityMode } from '../lib/timeline_semantics';
-import { ResolvedWindow } from './resolve_window';
-import { TimelineGeneratedDraft } from './timeline_reasoner_contract';
 import { PersonaContractV1 } from '../persona/persona_contract';
+
+export interface WorldRhythmDraftInput {
+  timestamp?: string;
+  action?: string;
+  location?: string;
+  internalMonologue?: string;
+  activityMode?: ActivityMode;
+}
 
 export type WorldTimeBand =
   | 'late_night'
@@ -43,11 +49,6 @@ export interface WorldRhythmSlot {
   encouraged_modes: WorldRhythmMode[];
   discouraged_modes: WorldRhythmMode[];
   notes: string[];
-}
-
-export interface TimelineWorldContext {
-  target: WorldRhythmSlot | null;
-  range_calendar: WorldRhythmSlot[];
 }
 
 export interface WorldRhythmValidationResult {
@@ -183,9 +184,12 @@ function describeBand(timeBand: WorldTimeBand, weekday: boolean, holidayKey: str
   };
 }
 
-function classifyDateKind(parts: TimestampParts): { weekday: boolean; holiday_key: string | null; day_kind: 'workday' | 'weekend' | 'holiday' } {
+function classifyDateKind(
+  parts: TimestampParts,
+  homeCountry?: string,
+): { weekday: boolean; holiday_key: string | null; day_kind: 'workday' | 'weekend' | 'holiday' } {
   const calendarDate = formatDate(parts);
-  const holidayKey = getHoliday(calendarDate, inferCountryFromOffset(parts.offset));
+  const holidayKey = getHoliday(calendarDate, resolveCountryCodeFromPersona(homeCountry, parts.offset));
   const weekday = ![0, 6].includes(dayOfWeek(parts));
   return {
     weekday,
@@ -194,13 +198,17 @@ function classifyDateKind(parts: TimestampParts): { weekday: boolean; holiday_ke
   };
 }
 
-export function buildWorldRhythmSlot(timestamp: string): WorldRhythmSlot | null {
+export function buildWorldRhythmSlot(
+  timestamp: string,
+  homeCountry?: string,
+  homeTimezone?: string,
+): WorldRhythmSlot | null {
   const parts = parseTimestampParts(timestamp);
   if (!parts) return null;
   const calendarDate = formatDate(parts);
-  const hemisphere = inferHemisphere(parts.offset);
+  const hemisphere = resolveHemisphereFromPersona(homeCountry, homeTimezone, parts.offset);
   const season = inferSeason(parts.month, hemisphere);
-  const dateKind = classifyDateKind(parts);
+  const dateKind = classifyDateKind(parts, homeCountry);
   const timeBand = inferTimeBand(parts.hour);
   const bandDescription = describeBand(timeBand, dateKind.weekday, dateKind.holiday_key);
   const seasonNotes = buildSeasonNotes(season);
@@ -216,19 +224,6 @@ export function buildWorldRhythmSlot(timestamp: string): WorldRhythmSlot | null 
     encouraged_modes: bandDescription.encouraged_modes,
     discouraged_modes: bandDescription.discouraged_modes,
     notes: [...bandDescription.notes, ...seasonNotes],
-  };
-}
-
-function makeDateTimestamp(date: string, offset: string | undefined): string {
-  return `${date}T12:00:00${offset || ''}`;
-}
-
-export function buildTimelineWorldContext(window: ResolvedWindow): TimelineWorldContext {
-  const startParts = parseTimestampParts(window.start);
-  const offset = startParts?.offset;
-  return {
-    target: window.target_timestamp_hint ? buildWorldRhythmSlot(window.target_timestamp_hint) : null,
-    range_calendar: window.calendar_dates.map((date) => buildWorldRhythmSlot(makeDateTimestamp(date, offset))).filter(Boolean) as WorldRhythmSlot[],
   };
 }
 
@@ -304,6 +299,8 @@ const DEFAULT_WORLD_RHYTHM_CONSTRAINTS: NonNullable<WorldRhythmConstraints> = {
   dinner: { start: '16:00', end: '22:30' },
   sleep: { start: '21:00', end: '09:00' },
   work_or_study: { start: '05:00', end: '03:00' },
+  exercise: { start: '05:30', end: '23:30' },
+  errands: { start: '06:00', end: '23:30' },
   nightlife: { start: '18:00', end: '06:00' },
 };
 
@@ -325,7 +322,7 @@ function isWithinRhythmWindow(hour: number, minute: number, constraint: { start:
   });
 }
 
-export function validateGeneratedWorldRhythm(draft: TimelineGeneratedDraft, customConstraints?: WorldRhythmConstraints): WorldRhythmValidationResult {
+export function validateGeneratedWorldRhythm(draft: WorldRhythmDraftInput, customConstraints?: WorldRhythmConstraints): WorldRhythmValidationResult {
   if (!draft.timestamp) {
     return { ok: true, matched_modes: [], issues: [] };
   }
@@ -335,8 +332,9 @@ export function validateGeneratedWorldRhythm(draft: TimelineGeneratedDraft, cust
     return { ok: true, matched_modes: [], issues: [] };
   }
 
-  const semanticModes = draft.sceneSemantics
-    ? worldModesFromActivityMode(draft.sceneSemantics.activityMode)
+  const explicitActivity = draft.activityMode;
+  const semanticModes = explicitActivity
+    ? worldModesFromActivityMode(explicitActivity)
     : [];
   const matchedModes = semanticModes.length > 0
     ? semanticModes
@@ -370,6 +368,12 @@ export function validateGeneratedWorldRhythm(draft: TimelineGeneratedDraft, cust
     }
     if (matchedModes.includes('work_or_study') && !isWithinRhythmWindow(hour, minute, constraints.work_or_study)) {
       issues.push(`Work or study activity falls outside the plausible window (${JSON.stringify(constraints.work_or_study)}).`);
+    }
+    if (matchedModes.includes('exercise') && !isWithinRhythmWindow(hour, minute, constraints.exercise)) {
+      issues.push(`Exercise activity falls outside the plausible window (${JSON.stringify(constraints.exercise)}).`);
+    }
+    if (matchedModes.includes('errands') && !isWithinRhythmWindow(hour, minute, constraints.errands)) {
+      issues.push(`Errands or shopping activity falls outside the plausible window (${JSON.stringify(constraints.errands)}).`);
     }
     if (matchedModes.includes('nightlife') && !isWithinRhythmWindow(hour, minute, constraints.nightlife)) {
       issues.push(`Nightlife activity falls outside the plausible window (${JSON.stringify(constraints.nightlife)}).`);

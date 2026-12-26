@@ -1,52 +1,23 @@
-import { timestampMillis } from '../lib/timeline-time';
-import { enumerateLogDates } from '../core/calendar_dates';
-import * as path from 'path';
-import { collectSources, TimelineSourceDependencies } from '../core/collect_sources';
-import { buildTimelineCollectorOutput } from '../core/collect_timeline_request';
-import { TimelineCollectorOutput, TimelineReasonerOutput } from '../core/timeline_reasoner_contract';
-import { buildTrace, makeTraceId, TimelineTrace } from '../core/trace';
-import {
-  TimelineResolutionMode as TimelineResolutionModeContract,
-  TimelineResolveSuccessContract,
-} from '../core/timeline_output_contract';
-import {
-  buildEmptyOutput,
-  buildForgetfulnessNotes,
-  buildGeneratedOutput,
-  buildReadOnlyHitOutput,
-  buildReadOnlyFastOutput,
-  buildReadOnlyFastEmptyOutput,
-} from '../core/build_timeline_output';
-import { defaultDurationForActivityMode } from '../core/build_consumption_view';
-import { parseMemoryFile } from '../lib/parse-memory';
-import { ParsedEpisode } from '../lib/types';
-import { executeGeneratedWrite, classifyWriteFailure } from '../core/execute_write';
-import { reasonWithPolicy } from '../core/reason_with_policy';
+import { TimelineConsumptionView, TimelineEventV3, TimelineSocialContext } from '../lib/types';
+import { ActivityMode, isActivityMode } from '../lib/timeline_semantics';
+import { computeFingerprint } from '../lib/fingerprint';
 import { formatDate, parseTimestampParts } from '../lib/time-utils';
+import { timestampMillis } from '../lib/timeline-time';
+import { TimelineEventStore } from '../storage/timeline_event_store';
 import { appendTraceLog } from '../storage/trace_log';
-import { writeEpisode, WriteEpisodeInput, WriteResult } from '../storage/write-episode';
-import { resolveWindow, ResolvedWindow, TimelineQueryPlan } from '../core/resolve_window';
-import { loadTimelinePersonaContractFromWorkspace } from '../persona/load_persona_contract';
-import { LegacyPersonaContractExtractor } from '../persona/extract_legacy_persona_contract';
-import { collectActiveFacts } from '../core/collect_active_facts';
-import { CollectedTimelineFact } from '../core/timeline_reasoner_contract';
+import {
+  READ_ONLY_FAST_EMPTY_DEBOUNCE_MINUTES,
+  buildEmptyConsumptionView,
+  buildPresentConsumptionView,
+  defaultDurationForActivityMode,
+} from '../core/consumption_view';
+import { validateAndNormalizeEvent } from '../core/event_guard';
+import { buildWorldRhythmSlot } from '../core/world_rhythm';
+import { buildTraceV3, makeTraceId, TimelineTraceV3 } from '../core/trace';
+import { PersonaContractV1 } from '../persona/persona_contract';
+import { LlmJsonClient } from '../runtime/llm_json_client';
 
-export type TimelineResolveMode = 'read_only' | 'allow_generate' | 'read_only_fast';
-
-export type TimelineResolveErrorCode =
-  | 'INVALID_INPUT'
-  | 'INVALID_RANGE'
-  | 'SOURCE_FAILURE'
-  | 'REASONER_UNAVAILABLE'
-  | 'GENERATION_UNAVAILABLE'
-  | 'INVALID_REASONER_OUTPUT'
-  | 'WRITE_BLOCKED'
-  | 'WRITE_CONFLICT'
-  | 'WRITE_FAILED'
-  | 'PARSE_ERROR'
-  | 'INTERNAL';
-
-export type TimelineResolutionMode = TimelineResolutionModeContract;
+export type TimelineResolveMode = 'allow_generate' | 'read_only' | 'read_only_fast';
 
 export interface TimelineResolveInput {
   query?: string;
@@ -54,733 +25,646 @@ export interface TimelineResolveInput {
   trace?: boolean;
 }
 
-export interface TimelineResolveSuccessOutput extends TimelineResolveSuccessContract {
-  trace?: TimelineTrace;
+export interface TimelineResolveDependencies {
+  store: TimelineEventStore;
+  currentTime: () => Promise<{ now: string; timezone: string }>;
+  personaContext: () => Promise<{ contract: PersonaContractV1; should_constrain_generation: boolean }>;
+  llmClient?: LlmJsonClient;
+  agentId?: string;
+  macroThresholdMinutes?: number;
+  lookbackHours?: number;
+  traceLogPath?: string;
+  llmTimeoutMs?: number;
 }
 
-export interface TimelineResolveFailureOutput {
-  ok: false;
+export interface TimelineResolveOutput {
+  ok: boolean;
   schema_version: '1.0';
   trace_id: string;
-  resolution_summary: TimelineResolveSuccessContract['resolution_summary'];
-  result?: TimelineResolveSuccessContract['result'];
+  resolution_summary: {
+    mode: string;
+    writes_attempted: number;
+    writes_succeeded: number;
+    llm_calls: number;
+    sources: string[];
+  };
+  result?: {
+    schema_version: '1.0';
+    document_type: 'timeline.window';
+    anchor: { now: string; timezone: string };
+    window: {
+      calendar_date: string;
+      preset: string;
+      semantic_target: string;
+      start: string;
+      end: string;
+    };
+    resolution: {
+      mode: string;
+      notes: string;
+      debounce_minutes?: number;
+    };
+    consumption: TimelineConsumptionView;
+    episodes: TimelineEventV3[];
+  };
   notes: string[];
-  error: {
-    code: TimelineResolveErrorCode;
-    message: string;
-  };
-  trace?: TimelineTrace;
+  error?: { code: string; message: string };
+  trace?: TimelineTraceV3;
 }
 
-export type TimelineResolveOutput = TimelineResolveSuccessOutput | TimelineResolveFailureOutput;
+const CURRENT_STATE_QUERY_RE = /^(现在|此刻|目前|now|right now|你在干嘛|你现在在干嘛|你现在在做什么|你在做什么|你现在在哪|你在哪|在忙吗|什么状态)[？?！!。.\s]*$/i;
 
-export interface TimelineRuntimeDependencies extends TimelineSourceDependencies {
-  writeEpisode?: (input: WriteEpisodeInput) => Promise<WriteResult>;
-  memoryFilePath?: (calendarDate: string) => string;
-  canonicalRootName?: string;
-  canonicalRootPath?: string;
-  legacyLogTimezone?: string;
-  traceLogPath?: string;
-  readOnlyFastLookbackDays?: number;
-  extractLegacyPersonaContract?: LegacyPersonaContractExtractor;
-  personaCacheDirName?: string;
-  personaExtractionMaxAttempts?: number;
-  planTimelineQuery?: (input: TimelineResolveInput, anchor: { now: string; timezone: string }) => Promise<TimelineQueryPlan>;
-  reasonTimeline?: (collector: TimelineCollectorOutput) => Promise<TimelineReasonerOutput | null>;
+function isCurrentStateQuery(query: string): boolean {
+  return CURRENT_STATE_QUERY_RE.test(query.trim());
 }
 
-function createDefaultDependencies(
-  overrides: Partial<TimelineRuntimeDependencies> = {},
-): TimelineRuntimeDependencies {
-  const deps: TimelineRuntimeDependencies = {
-    currentTime: async () => ({
-      now: new Date().toISOString(),
-      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-    }),
-    sessionsHistory: async () => [],
-    memoryGet: async () => '',
-    writeEpisode,
-    memoryFilePath: (calendarDate: string) => `memory/${calendarDate}.md`,
-    canonicalRootName: 'memory',
-    traceLogPath: path.join(process.cwd(), '.timeline-cache', 'stella-timeline-plugin-trace.log'),
-    readOnlyFastLookbackDays: 7,
-    personaCacheDirName: '.timeline-cache/persona-contract',
-    personaExtractionMaxAttempts: 3,
-  };
+const QUERY_STOPWORDS = new Set([
+  '你', '我', '他', '她', '的', '了', '吗', '呢', '吧', '呀', '啊', '在', '是', '有',
+  '什么', '怎么', '哪', '哪里', '时候', '那次', '上次', '最近', '上个月', '去年',
+  '还', '记得', '干嘛', '做什么', '做', '过', '去', '来', '这', '那',
+]);
 
-  const merged = { ...deps, ...overrides };
-  if (!merged.personaContext) {
-    merged.personaContext = async () => {
-      const loaded = await loadTimelinePersonaContractFromWorkspace(process.cwd(), {
-        extractLegacyPersonaContract: merged.extractLegacyPersonaContract,
-        cacheDirName: merged.personaCacheDirName,
-        maxAttempts: merged.personaExtractionMaxAttempts,
-      });
-      return {
-        contract: loaded.contract,
-        available_sources: loaded.available_sources,
-        should_constrain_generation: loaded.should_constrain_generation,
-      };
-    };
+export function extractQueryTokens(query: string): string[] {
+  const cleaned = query.toLowerCase().replace(/[？?！!。，,、；;：:"'“”‘’()（）\[\]【】\s]+/g, ' ').trim();
+  if (!cleaned) return [];
+  const tokens = new Set<string>();
+
+  for (const latin of cleaned.match(/[a-z0-9_-]{2,}/g) || []) {
+    if (!QUERY_STOPWORDS.has(latin)) tokens.add(latin);
   }
-  return merged;
-}
 
-let runtimeDependencies: TimelineRuntimeDependencies = createDefaultDependencies();
-
-export function setTimelineResolveDependencies(deps: Partial<TimelineRuntimeDependencies>): void {
-  runtimeDependencies = createDefaultDependencies({ ...runtimeDependencies, ...deps });
-}
-
-export function resetTimelineResolveDependencies(): void {
-  runtimeDependencies = createDefaultDependencies();
-}
-
-function getEffectiveTimelineDependencies(
-  overrides?: Partial<TimelineRuntimeDependencies>,
-): TimelineRuntimeDependencies {
-  return createDefaultDependencies({
-    ...runtimeDependencies,
-    ...overrides,
-  });
-}
-
-function validateTimelineResolveInput(input: TimelineResolveInput): void {
-  if (!String(input.query || '').trim()) {
-    throw new Error('timeline_resolve requires query');
-  }
-}
-
-function classifyTimelineResolveError(error: Error): TimelineResolveErrorCode {
-  const message = error.message || 'Unknown timeline_resolve failure';
-  if (message.includes('timeline_resolve requires query')) {
-    return 'INVALID_INPUT';
-  }
-  if (
-    message.includes('Invalid explicit range')
-    || message.includes('normalized_point')
-    || message.includes('normalized_start')
-    || message.includes('normalized_end')
-  ) {
-    return 'INVALID_RANGE';
-  }
-  if (
-    message.includes('Timeline reasoner dependency missing')
-    || message.includes('Timeline reasoner returned no decision')
-    || message.includes('Timeline query planner dependency missing')
-    || message.includes('Timeline query planner returned no decision')
-  ) {
-    return 'REASONER_UNAVAILABLE';
-  }
-  if (
-    message.includes('Timeline reasoner returned mismatched request_id')
-    || message.includes('Timeline reasoner did not return a JSON object')
-    || message.includes('Timeline reasoner did not return a parseable JSON object')
-    || message.includes('Timeline query planner returned mismatched request_id')
-    || message.includes('Timeline query planner did not return a JSON object')
-    || message.includes('Timeline query planner did not return a parseable JSON object')
-  ) {
-    return 'INVALID_REASONER_OUTPUT';
-  }
-  if (message.includes('LLM generation')) return 'GENERATION_UNAVAILABLE';
-  if (message.includes('Generated draft')) return 'GENERATION_UNAVAILABLE';
-  if (message.includes('Invalid reasoner output')) return 'INVALID_REASONER_OUTPUT';
-  if (message.includes('Canonical daily logs')) return 'WRITE_BLOCKED';
-  if (message.includes('Lock already held')) return 'WRITE_CONFLICT';
-  if (message.includes('write dependency missing')) return 'WRITE_BLOCKED';
-  if (message.includes('parse')) return 'PARSE_ERROR';
-  if (message.includes('sessions_history') || message.includes('memory_get') || message.includes('memory_search')) {
-    return 'SOURCE_FAILURE';
-  }
-  return 'INTERNAL';
-}
-
-function normalizeMode(mode?: TimelineResolveMode): TimelineResolveMode {
-  return mode || 'allow_generate';
-}
-
-function calendarDateFromTimestamp(timestamp: string): string {
-  const parts = parseTimestampParts(timestamp);
-  if (!parts) throw new Error(`Generated timestamp is not parseable: ${timestamp}`);
-  return formatDate(parts);
-}
-
-function isParsedEpisodeActiveAt(episode: ParsedEpisode, anchorIso: string, legacyLogTimezone?: string): boolean {
-  const episodeMs = timestampMillis(episode.timestamp, legacyLogTimezone);
-  const anchorMs = timestampMillis(anchorIso, legacyLogTimezone);
-  if (Number.isNaN(episodeMs) || Number.isNaN(anchorMs)) return false;
-  const elapsedMinutes = (anchorMs - episodeMs) / 60_000;
-  if (elapsedMinutes < 0) return false;
-  const duration = episode.estimatedDurationMinutes ?? defaultDurationForActivityMode(undefined);
-  return elapsedMinutes < duration;
-}
-
-function selectLatestUnexpiredParsedEpisode(episodes: ParsedEpisode[], anchorIso: string, legacyLogTimezone?: string): ParsedEpisode | undefined {
-  return episodes.filter(episode => isParsedEpisodeActiveAt(episode, anchorIso, legacyLogTimezone))
-    .sort((a, b) => timestampMillis(b.timestamp, legacyLogTimezone) - timestampMillis(a.timestamp, legacyLogTimezone))[0];
-}
-
-function mapCollectedFactToParsedEpisode(fact: CollectedTimelineFact): ParsedEpisode {
-  return {
-    timestamp: fact.timestamp,
-    location: fact.location,
-    action: fact.action,
-    emotionTags: fact.emotion_tags,
-    appearance: fact.appearance,
-    internalMonologue: fact.internal_monologue,
-    parseLevel: fact.parse_level,
-    confidence: fact.confidence,
-    estimatedDurationMinutes: fact.estimated_duration_minutes,
-    eventId: fact.event_id,
-    parentEventTag: fact.parent_event_tag,
-    parentEventPhase: fact.parent_event_phase,
-    parentEventProgress: fact.parent_event_progress,
-  };
-}
-
-export type TimelineReadOnlyFastSnapshot =
-  | {
-      status: 'hit';
-      source: 'same_day_fast_hit' | 'lookback_active_fact';
-      now: string;
-      timezone: string;
-      calendarDate: string;
-      parsed: ParsedEpisode;
+  for (const run of cleaned.match(/[\u4e00-\u9fff]{2,}/g) || []) {
+    let stripped = run;
+    for (const sw of ['上个月', '什么时候', '还记得吗', '还记得', '你在干嘛', '你在做什么', '做什么', '干嘛', '那次', '上次', '最近', '昨天', '昨晚', '上午', '下午', '晚上']) {
+      stripped = stripped.split(sw).join(' ');
     }
-  | {
-      status: 'empty';
-      now: string;
-      timezone: string;
-      calendarDate: string;
-    };
-
-export async function resolveReadOnlyFastSnapshot(
-  deps: Pick<TimelineRuntimeDependencies, 'currentTime' | 'memoryGet' | 'readOnlyFastLookbackDays' | 'legacyLogTimezone'>,
-): Promise<TimelineReadOnlyFastSnapshot> {
-  const currentTime = await deps.currentTime();
-  const timezone = currentTime.timezone;
-  const nowISO = currentTime.now;
-  const calendarDate = formatDate(parseTimestampParts(nowISO)!);
-  const stubInput: TimelineResolveInput = { query: 'now', mode: 'read_only_fast' };
-  const stubWindow: ResolvedWindow = {
-    start: nowISO,
-    end: nowISO,
-    calendar_dates: [calendarDate],
-    query_range: 'now',
-    semantic_target: 'now',
-    collection_scope: 'today_so_far',
-    timezone,
-    calendar_date: calendarDate,
-    normalization_notes: [],
-  };
-
-  const zone = deps.legacyLogTimezone ?? timezone;
-  const currentDates = enumerateLogDates(nowISO, nowISO, zone);
-  const currentHits = await Promise.all(currentDates.map(async date => ({ date,
-    episode: selectLatestUnexpiredParsedEpisode(parseMemoryFile(await deps.memoryGet(date, stubWindow, stubInput)), nowISO, zone),
-  })));
-  const currentDayHit = currentHits.filter(hit => hit.episode)
-    .sort((a, b) => timestampMillis(b.episode!.timestamp, zone) - timestampMillis(a.episode!.timestamp, zone))[0];
-  if (currentDayHit) {
-    return {
-      status: 'hit',
-      source: 'same_day_fast_hit',
-      now: nowISO,
-      timezone,
-      calendarDate: currentDayHit.date,
-      parsed: currentDayHit.episode!,
-    };
-  }
-
-  const lookbackDays = Number.isInteger(deps.readOnlyFastLookbackDays)
-    ? Math.max(0, Number(deps.readOnlyFastLookbackDays))
-    : 7;
-
-  if (lookbackDays > 1) {
-    const activeFacts = await collectActiveFacts(
-      (candidateDate) => deps.memoryGet(candidateDate, stubWindow, stubInput),
-      nowISO,
-      lookbackDays,
-      deps.legacyLogTimezone ?? timezone,
-    );
-    const lookbackHit = activeFacts.find((fact) => fact.calendar_date !== calendarDate);
-    if (lookbackHit) {
-      return {
-        status: 'hit',
-        source: 'lookback_active_fact',
-        now: nowISO,
-        timezone,
-        calendarDate: lookbackHit.calendar_date,
-        parsed: mapCollectedFactToParsedEpisode(lookbackHit),
-      };
-    }
-  }
-
-  return {
-    status: 'empty',
-    now: nowISO,
-    timezone,
-    calendarDate,
-  };
-}
-
-function persistTraceIfConfigured(
-  output: TimelineResolveOutput,
-  _input: TimelineResolveInput,
-  deps: TimelineRuntimeDependencies,
-  requestedRange: string,
-): boolean {
-  if (!deps.traceLogPath) return false;
-
-  try {
-    let traceError = null;
-    if (!output.ok) {
-      traceError = output.error;
-    } else if (output.trace) {
-      if (output.trace.decision.error_code) {
-        traceError = {
-          code: output.trace.decision.error_code,
-          message: output.trace.fingerprint.reason || 'Reasoner or guard policy violation',
-        };
-      } else if (output.trace.write.error) {
-        traceError = {
-          code: output.trace.write.error_code || 'WRITE_FAILED',
-          message: output.trace.write.error,
-          outcome: output.trace.write.outcome,
-        };
+    for (const seg of stripped.split(/\s+/).filter((s) => s.length >= 2)) {
+      if (!QUERY_STOPWORDS.has(seg)) tokens.add(seg);
+      for (let i = 0; i <= seg.length - 2; i += 1) {
+        const bi = seg.slice(i, i + 2);
+        if (!QUERY_STOPWORDS.has(bi)) tokens.add(bi);
       }
     }
-
-    appendTraceLog(
-      {
-        trace_id: output.trace_id,
-        event: 'timeline_resolve',
-        ts: new Date().toISOString(),
-        payload: {
-          ok: output.ok,
-          requested_range: requestedRange,
-          error: traceError,
-          resolution_mode: output.resolution_summary.mode,
-          notes: output.notes,
-          trace: output.trace ?? null,
-        },
-      },
-      deps.traceLogPath,
-    );
-  } catch {
-    return false;
   }
 
-  return true;
+  return [...tokens];
 }
 
-function finalizeTimelineOutput(
-  output: TimelineResolveOutput,
-  input: TimelineResolveInput,
-  deps: TimelineRuntimeDependencies,
-  requestedRange: string,
-): TimelineResolveOutput {
-  persistTraceIfConfigured(output, input, deps, requestedRange);
-  if (!input.trace) {
-    delete output.trace;
+async function searchHistoricalCandidates(store: TimelineEventStore, query: string, limit = 15): Promise<TimelineEventV3[]> {
+  const tokens = extractQueryTokens(query);
+  if (tokens.length === 0) return [];
+  const all = await store.listAllEvents();
+  const scored: Array<{ event: TimelineEventV3; score: number }> = [];
+  for (const event of all) {
+    const hay = [
+      event.location,
+      event.city,
+      event.action,
+      event.appearance,
+      event.emotion_primary,
+      event.emotion_secondary,
+      event.environment_mood,
+      event.parent_event_phase,
+      ...(event.location_props || []),
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    let score = 0;
+    for (const tok of tokens) {
+      if (hay.includes(tok)) score += tok.length;
+    }
+    if (score > 0) scored.push({ event, score });
+  }
+  scored.sort((a, b) => b.score - a.score || timestampMillis(b.event.timestamp) - timestampMillis(a.event.timestamp));
+  return scored.slice(0, limit).map((s) => s.event);
+}
+
+function makeEventId(timestamp: string): string {
+  const parts = parseTimestampParts(timestamp);
+  if (parts) {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `evt-${parts.year}${pad(parts.month)}${pad(parts.day)}-${pad(parts.hour)}${pad(parts.minute)}${pad(parts.second)}-${Math.floor(Math.random() * 900 + 100)}`;
+  }
+  return `evt-${Date.now()}`;
+}
+
+interface LlmResolveDecision {
+  request_type?: 'now' | 'past_point' | 'past_range';
+  time_interpretation?: string;
+  action?: 'reuse_existing_fact' | 'generate_new_fact' | 'return_empty';
+  selected_event_id?: string;
+  continuity?: { judged?: boolean; is_continuing?: boolean; reason?: string };
+  rationale_summary?: string;
+  generated_event?: {
+    timestamp?: string;
+    location?: string;
+    city?: string;
+    action?: string;
+    activity_mode?: ActivityMode;
+    appearance?: string;
+    appearance_transition?: 'inherit' | 'change_required' | 'change_allowed' | 'unknown';
+    appearance_change_reason?: string;
+    emotion_primary?: string;
+    emotion_secondary?: string;
+    internal_monologue?: string;
+    environment_mood?: string;
+    social_context?: TimelineSocialContext;
+    location_props?: string[];
+    lighting_hint?: string;
+    framing_hint?: string;
+    estimated_duration_minutes?: number;
+    parent_event_tag?: string;
+    parent_event_phase?: string;
+    parent_event_progress?: number;
+    confidence?: number;
+  };
+}
+
+const RESOLVE_SYSTEM_PROMPT = [
+  'You are the Timeline v3 unified temporal resolver.',
+  'Given user_query, anchor, world_rhythm, persona, and candidate_events (sorted newest first), decide in ONE step:',
+  '1. Classify request_type: "now" | "past_point" | "past_range". ("昨晚" -> past_range, "昨晚八点" -> past_point, "最近一次..." -> past_range).',
+  '2. Prefer reusing an existing candidate_event (action="reuse_existing_fact", selected_event_id=<exact event_id>).',
+  '3. Macro event refinement: if a candidate has estimated_duration_minutes > 120, has no parent_event_tag, is currently active, and no active child phase covers now, set action="generate_new_fact" with parent_event_tag=<exact parent event_id>, distinct parent_event_phase, and parent_event_progress in [0,1]. NEVER refine an event that already has parent_event_tag.',
+  '4. If mode is "read_only", NEVER output action="generate_new_fact".',
+  '5. In "allow_generate", use "return_empty" for late-night sleep gaps or hard persona/rhythm conflicts, with a forgetfulness rationale_summary.',
+  '6. When generating, populate rich visual fields (city, lighting_hint, framing_hint, location_props, environment_mood, social_context, appearance) coherent with season, time_band, and persona.',
+  'Output strict JSON only matching:',
+  '{"request_type":"now|past_point|past_range","time_interpretation":"string","action":"reuse_existing_fact|generate_new_fact|return_empty","selected_event_id":"optional","continuity":{"judged":true,"is_continuing":true,"reason":"string"},"rationale_summary":"string","generated_event":{"timestamp":"ISO","location":"string","city":"optional","action":"string","activity_mode":"leisure","appearance":"string","appearance_transition":"inherit|change_required|change_allowed","appearance_change_reason":"optional","emotion_primary":"string","emotion_secondary":"optional","environment_mood":"optional","social_context":"alone|with_friends|in_conversation|public","location_props":["string"],"lighting_hint":"optional","framing_hint":"optional","estimated_duration_minutes":60,"parent_event_tag":"optional","parent_event_phase":"optional","parent_event_progress":0.5,"confidence":0.8}}',
+].join('\n');
+
+function maybePersistTrace(output: TimelineResolveOutput, deps: TimelineResolveDependencies, includeTrace?: boolean): TimelineResolveOutput {
+  if (output.trace && deps.traceLogPath) {
+    appendTraceLog(output.trace as unknown as Record<string, unknown>, deps.traceLogPath);
+  }
+  if (!includeTrace) {
+    const { trace: _omit, ...rest } = output;
+    return rest;
   }
   return output;
 }
 
-function makeRequestId(): string {
-  return `timeline-request-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
-}
-
-async function maybePlanTimelineQuery(
-  input: TimelineResolveInput,
-  deps: TimelineRuntimeDependencies,
-  anchor: { now: string; timezone: string },
-): Promise<TimelineQueryPlan> {
-  if (!deps.planTimelineQuery) {
-    throw new Error('Timeline query planner dependency missing');
-  }
-
-  const plan = await deps.planTimelineQuery(input, anchor);
-  if (!plan) {
-    throw new Error('Timeline query planner returned no decision');
-  }
-  return plan;
-}
-
-
-function buildDegradedForgetfulnessOutput(opts: {
-  requestedRange: string;
-  sourceOrder: string[];
-  timezone: string;
-  errorCode: TimelineResolveErrorCode;
-  errorMessage: string;
-}): TimelineResolveSuccessOutput {
-  const { requestedRange, sourceOrder, timezone, errorCode, errorMessage } = opts;
-  const traceId = makeTraceId();
-  const nowIso = new Date().toISOString();
-  const forgetfulnessNote = '这段时间的事有些模糊，记不太清了。';
-  // output.notes only contains the user-facing forgetfulness note.
-  // The raw error message is kept in trace.notes only, to avoid polluting downstream prompts.
-  const traceNotes = [forgetfulnessNote, errorMessage];
-  const trace = buildTrace({
-    requested_range: requestedRange,
-    actual_range: 'error_degraded',
-    source_order: sourceOrder,
-    source_summary: {
-      sessions_history_count: 0,
-      sessions_history_preview: null,
-      memory_chars: 0,
-      memory_search_count: 0,
-      memory_search_preview: [],
-      parsed_episode_count: 0,
-    },
-    fingerprint: { checked: false, matched: false, compared_episodes: 0, reason: errorMessage },
-    appearance: { inherited: false, reason: 'error-degraded' },
-    write: { attempted: false, succeeded: false, guard: 'not_attempted', outcome: 'not_attempted', writer: 'stella-timeline-plugin' },
-    decision: { resolution_mode: 'empty_window', write_outcome: 'not_attempted', category: 'error_degraded', error_code: errorCode },
-    notes: traceNotes,
-  }, traceId);
-  const effectiveTimezone = timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  return {
-    ok: true,
-    schema_version: '1.0',
-    trace_id: traceId,
-    resolution_summary: {
-      mode: 'empty_window',
-      writes_attempted: 0,
-      writes_succeeded: 0,
-      sources: sourceOrder,
-      confidence_min: 0,
-      confidence_max: 0,
-    },
-    result: {
-      schema_version: '1.0',
-      document_type: 'timeline.window',
-      anchor: { now: nowIso, timezone: effectiveTimezone },
-      window: {
-        calendar_date: nowIso.slice(0, 10),
-        preset: requestedRange,
-        semantic_target: requestedRange,
-        collection_scope: 'today_so_far',
-        start: nowIso,
-        end: nowIso,
-        idempotency_key: 'none',
-      },
-      resolution: { mode: 'empty_window', notes: forgetfulnessNote },
-      consumption: {
-        schema_version: '1.0',
-        document_type: 'timeline.consumption',
-        query: {
-          preset: requestedRange,
-          semantic_target: requestedRange,
-          collection_scope: 'today_so_far',
-          resolution_mode: 'empty_window',
-        },
-        fact: {
-          status: 'empty',
-          source_type: 'none',
-        },
-      },
-      episodes: [],
-    },
-    notes: [forgetfulnessNote],
-    trace,
-  };
-}
-
 export async function timelineResolve(
   input: TimelineResolveInput,
-  dependencyOverrides?: Partial<TimelineRuntimeDependencies>,
+  deps: TimelineResolveDependencies,
 ): Promise<TimelineResolveOutput> {
-  const deps = getEffectiveTimelineDependencies(dependencyOverrides);
-  let sourceOrder: string[] = [];
-  let requestedRange = 'unknown';
-  let timezone = '';
+  const traceId = makeTraceId('tlr');
+  const query = String(input?.query || '').trim();
+  const mode: TimelineResolveMode = input?.mode || 'allow_generate';
+  const macroThreshold = deps.macroThresholdMinutes ?? 120;
+  const lookbackHours = deps.lookbackHours ?? 72;
+
+  if (mode !== 'read_only_fast' && !query) {
+    const trace = buildTraceV3({
+      operation: 'timeline_resolve',
+      outcome: 'invalid_input',
+      llm_calls: 0,
+      error_code: 'INVALID_INPUT',
+      notes: ['timeline_resolve requires query'],
+    }, traceId);
+    return maybePersistTrace({
+      ok: false,
+      schema_version: '1.0',
+      trace_id: traceId,
+      resolution_summary: { mode: 'error', writes_attempted: 0, writes_succeeded: 0, llm_calls: 0, sources: [] },
+      notes: ['timeline_resolve requires query'],
+      error: { code: 'INVALID_INPUT', message: 'timeline_resolve requires query' },
+      trace,
+    }, deps, input?.trace);
+  }
 
   try {
-    const effectiveMode = normalizeMode(input.mode);
+    const { now, timezone } = await deps.currentTime();
+    const personaLoaded = await deps.personaContext();
+    const persona = personaLoaded.contract;
+    const recentWindow = await deps.store.listRecentWindow(now, lookbackHours, 7, macroThreshold);
+    const localDate = now.slice(0, 10);
 
-    if (effectiveMode === 'read_only_fast') {
-      const traceId = makeTraceId();
-      const snapshot = await resolveReadOnlyFastSnapshot(deps);
-      timezone = snapshot.timezone;
-
-      if (snapshot.status === 'hit') {
-        const successOutput = buildReadOnlyFastOutput({
-          traceId,
-          parsed: snapshot.parsed,
-          calendarDate: snapshot.calendarDate,
-          now: snapshot.now,
-          timezone: snapshot.timezone,
+    // 1. Zero-LLM fast path: read_only_fast OR current-state query with an active instant event.
+    if (mode === 'read_only_fast' || (isCurrentStateQuery(query) && recentWindow.activeInstant)) {
+      const hit = recentWindow.activeInstant || (mode === 'read_only_fast' ? recentWindow.activeMacro : null);
+      if (hit) {
+        const consumption = buildPresentConsumptionView({
+          preset: 'now',
+          semanticTarget: 'now',
+          collectionScope: 'active_window',
+          resolutionMode: 'read_only_fast_hit',
+          timeInterpretation: 'Current active timeline event reused with zero LLM calls.',
+          sourceType: 'canon',
+          event: hit,
+          continuity: { judged: true, is_continuing: true, reason: 'Within active estimated duration window.' },
+          continuityRelation: 'same_scene_continuation',
+          fallbackCity: persona.identity.home_city,
         });
-        return { ...successOutput } as TimelineResolveSuccessOutput;
+        const trace = buildTraceV3({
+          operation: 'timeline_resolve',
+          outcome: 'read_only_fast_hit',
+          llm_calls: 0,
+          event_id: hit.event_id,
+          notes: ['Served directly from openKeyedStoreV2 with zero LLM calls.'],
+        }, traceId);
+        return maybePersistTrace({
+          ok: true,
+          schema_version: '1.0',
+          trace_id: traceId,
+          resolution_summary: {
+            mode: 'read_only_fast_hit',
+            writes_attempted: 0,
+            writes_succeeded: 0,
+            llm_calls: 0,
+            sources: ['openKeyedStoreV2'],
+          },
+          result: {
+            schema_version: '1.0',
+            document_type: 'timeline.window',
+            anchor: { now, timezone },
+            window: { calendar_date: localDate, preset: 'now', semantic_target: 'now', start: hit.timestamp, end: now },
+            resolution: { mode: 'read_only_fast_hit', notes: 'Active event reused with zero LLM calls.' },
+            consumption,
+            episodes: [hit],
+          },
+          notes: ['Active event reused with zero LLM calls.'],
+          trace,
+        }, deps, input?.trace);
       }
 
-      const emptyOutput = buildReadOnlyFastEmptyOutput({
-        traceId,
-        now: snapshot.now,
-        timezone: snapshot.timezone,
-        calendarDate: snapshot.calendarDate,
-      });
-      return { ...emptyOutput } as TimelineResolveSuccessOutput;
-    }
-
-    validateTimelineResolveInput(input);
-    const pipelineMode = normalizeMode(input.mode) as 'read_only' | 'allow_generate';
-    const traceId = makeTraceId();
-
-    const currentTime = await deps.currentTime();
-    timezone = currentTime.timezone;
-    const queryPlan = await maybePlanTimelineQuery(input, deps, {
-      now: currentTime.now,
-      timezone: currentTime.timezone,
-    });
-    requestedRange = queryPlan.target_time_range;
-    const window = resolveWindow(queryPlan, currentTime.now, currentTime.timezone);
-    const sources = await collectSources(deps, window, input);
-    sourceOrder = sources.sourceOrder;
-    const collector = buildTimelineCollectorOutput(makeRequestId(), input, window, sources);
-    if (!deps.reasonTimeline) {
-      throw new Error('Timeline reasoner dependency missing');
-    }
-    const reasonResult = await reasonWithPolicy({
-      collector,
-      mode: pipelineMode,
-      reasonTimeline: deps.reasonTimeline,
-    });
-    let reasoned = reasonResult.reasoned;
-    let guard = reasonResult.guard;
-
-    let output: TimelineResolveSuccessOutput;
-    let traceAppearance: TimelineTrace['appearance'] = { inherited: false, reason: 'not-applicable' };
-    let traceWrite: TimelineTrace['write'] = {
-      attempted: false,
-      succeeded: false,
-      guard: 'not_attempted',
-      outcome: 'not_attempted',
-      writer: 'stella-timeline-plugin',
-    };
-    let traceFingerprint: TimelineTrace['fingerprint'] = {
-      checked: collector.candidate_facts.length > 0,
-      matched: false,
-      compared_episodes: collector.candidate_facts.length,
-      reason: reasoned.rationale.summary,
-    };
-    let decision: TimelineTrace['decision'] = {
-      resolution_mode: guard.outcome === 'reuse_existing_fact'
-        ? 'read_only_hit'
-        : guard.outcome === 'generate_new_fact'
-          ? 'generated_new'
-          : 'empty_window',
-      write_outcome: traceWrite.outcome,
-      category: reasoned.request_type,
-    };
-
-    if (guard.outcome === 'reuse_existing_fact' && guard.selected_fact) {
-      output = buildReadOnlyHitOutput({
-        traceId,
-        selectedFact: guard.selected_fact,
-        window,
-        collector,
-        reasoned,
-      });
-      traceAppearance = {
-        inherited: false,
-        reason: 'existing canon reused after LLM reasoner selected a matching fact',
-        source_episode_timestamp: guard.selected_fact.timestamp,
-      };
-      traceFingerprint = {
-        checked: collector.candidate_facts.length > 0,
-        matched: true,
-        compared_episodes: collector.candidate_facts.length,
-        idempotency_key: output.result?.window.idempotency_key,
-        matched_episode_timestamp: guard.selected_fact.timestamp,
-        reason: reasoned.rationale.summary,
-      };
-      decision = {
-        resolution_mode: output.resolution_summary.mode,
-        write_outcome: traceWrite.outcome,
-        category: reasoned.request_type,
-      };
-    } else if (guard.outcome === 'generate_new_fact' && guard.generated_fact) {
-        const writeExecution = await executeGeneratedWrite({
-          window,
-          sources,
-          collector,
-          generatedFact: guard.generated_fact,
-          generationReason: guard.generated_fact.reason || reasoned.rationale.summary || 'llm-guided semantic timeline synthesis',
-          estimatedDurationMinutesOverride: reasoned.estimated_duration_minutes,
-          deps: {
-            memoryFilePath: deps.memoryFilePath,
-            canonicalRootName: deps.canonicalRootName,
-            canonicalRootPath: deps.canonicalRootPath,
-            legacyLogTimezone: deps.legacyLogTimezone,
-            writeEpisode: deps.writeEpisode,
+      if (mode === 'read_only_fast') {
+        const consumption = buildEmptyConsumptionView({
+          preset: 'now',
+          semanticTarget: 'now',
+          collectionScope: 'active_window',
+          resolutionMode: 'empty_window',
+          summary: '当前没有未过期的活跃场景。',
+        });
+        const trace = buildTraceV3({
+          operation: 'timeline_resolve',
+          outcome: 'empty_window',
+          llm_calls: 0,
+          notes: ['No unexpired active event found in read_only_fast mode.'],
+        }, traceId);
+        return maybePersistTrace({
+          ok: true,
+          schema_version: '1.0',
+          trace_id: traceId,
+          resolution_summary: {
+            mode: 'empty_window',
+            writes_attempted: 0,
+            writes_succeeded: 0,
+            llm_calls: 0,
+            sources: ['openKeyedStoreV2'],
           },
-          calendarDateFromTimestamp,
-        });
-        const {
-          generated,
-          generatedCalendarDate,
-          filePath,
-          normalizedWriteResult,
-          writeGuard,
-        } = writeExecution;
-        traceAppearance = generated.appearance;
-        const failedWrite = !normalizedWriteResult.success ? classifyWriteFailure(normalizedWriteResult) : null;
+          result: {
+            schema_version: '1.0',
+            document_type: 'timeline.window',
+            anchor: { now, timezone },
+            window: { calendar_date: localDate, preset: 'now', semantic_target: 'now', start: now, end: now },
+            resolution: {
+              mode: 'empty_window',
+              notes: 'No active event; debounce 30m.',
+              debounce_minutes: READ_ONLY_FAST_EMPTY_DEBOUNCE_MINUTES,
+            },
+            consumption,
+            episodes: [],
+          },
+          notes: ['No active event; debounce 30m.'],
+          trace,
+        }, deps, input?.trace);
+      }
+    }
 
-        const resolutionMode: TimelineResolutionMode = normalizedWriteResult.success
-          ? normalizedWriteResult.outcome === 'noop_existing'
-            ? 'already_present'
-            : 'generated_new'
-          : failedWrite?.mode ?? 'write_failed';
-        traceWrite = {
-          attempted: true,
-          succeeded: normalizedWriteResult.success && normalizedWriteResult.outcome === 'appended',
-          file_path: filePath,
-          outcome: normalizedWriteResult.outcome,
-          error_code: normalizedWriteResult.error_code,
-          error: normalizedWriteResult.success ? undefined : normalizedWriteResult.error,
-          recovery_hint: normalizedWriteResult.recovery_hint,
-          guard: writeGuard,
-          writer: 'stella-timeline-plugin',
-        };
-        traceFingerprint = {
-          checked: true,
-          matched: false,
-          compared_episodes: collector.candidate_facts.length,
-          idempotency_key: normalizedWriteResult.idempotency_key || generated.idempotencyKey,
-          reason: generated.generationReason,
-        };
-        decision = {
-          resolution_mode: resolutionMode,
-          write_outcome: normalizedWriteResult.outcome,
-          category: normalizedWriteResult.success ? reasoned.request_type : 'write_failure',
-          error_code: failedWrite?.errorCode,
-        };
+    // 2. Collect candidate events (token-scored historical recall + recent 30 days) for single-shot LLM resolution.
+    const from30d = new Date(timestampMillis(now) - 30 * 86_400_000).toISOString();
+    const recent30d = await deps.store.queryEvents({ fromIso: from30d, toIso: now, limit: 40 });
+    const keywordMatches = await searchHistoricalCandidates(deps.store, query, 15);
+    const candidateMap = new Map<string, TimelineEventV3>();
+    for (const evt of [...recentWindow.activeEvents, ...keywordMatches, ...recent30d]) {
+      candidateMap.set(evt.event_id, evt);
+    }
+    const candidates = [...candidateMap.values()].slice(0, 35);
 
-        output = buildGeneratedOutput({
-          traceId,
-          window,
-          collector,
-          reasoned,
-          resolutionMode,
-          generated,
-          generatedCalendarDate,
-          filePath,
-          normalizedWriteResult,
-          sources: sources.sourceOrder,
+    // If no LLM client is available, try deterministic keyword hit or degrade gracefully to forgetfulness.
+    if (!deps.llmClient) {
+      if (keywordMatches.length > 0) {
+        const hit = keywordMatches[0];
+        const consumption = buildPresentConsumptionView({
+          preset: 'past_range',
+          semanticTarget: 'past_range',
+          resolutionMode: 'read_only_hit',
+          sourceType: 'canon',
+          event: hit,
+          fallbackCity: persona.identity.home_city,
         });
-    } else {
-      output = buildEmptyOutput({
-        traceId,
-        window,
-        collector,
-        reasoned,
-        notesOverride: pipelineMode === 'allow_generate'
-          ? buildForgetfulnessNotes(reasoned, window)
+        return maybePersistTrace({
+          ok: true,
+          schema_version: '1.0',
+          trace_id: traceId,
+          resolution_summary: { mode: 'read_only_hit', writes_attempted: 0, writes_succeeded: 0, llm_calls: 0, sources: ['openKeyedStoreV2'] },
+          result: {
+            schema_version: '1.0',
+            document_type: 'timeline.window',
+            anchor: { now, timezone },
+            window: { calendar_date: hit.local_date, preset: 'past_range', semantic_target: 'past_range', start: hit.timestamp, end: now },
+            resolution: { mode: 'read_only_hit', notes: 'Matched historical event via keyword search.' },
+            consumption,
+            episodes: [hit],
+          },
+          notes: ['Matched historical event via keyword search.'],
+        }, deps, input?.trace);
+      }
+      throw new Error('Timeline LLM client unavailable');
+    }
+
+    // 3. Single-shot api.runtime.llm.complete (replacing old Planner + Reasoner multi-subagent chain).
+    const worldSlot = buildWorldRhythmSlot(now, persona.identity.home_country, persona.identity.home_timezone);
+    const nowMs = timestampMillis(now);
+    const llmResp = await deps.llmClient.completeJson<LlmResolveDecision>({
+      agentId: deps.agentId || 'main',
+      systemPrompt: RESOLVE_SYSTEM_PROMPT,
+      userPrompt: JSON.stringify({
+        query,
+        mode,
+        anchor: { now, timezone },
+        world_rhythm: worldSlot,
+        persona: personaLoaded.should_constrain_generation ? persona : undefined,
+        candidate_events: candidates.map((e) => {
+          const elapsedMin = Math.max(0, Math.round((nowMs - timestampMillis(e.timestamp)) / 60_000));
+          return {
+            event_id: e.event_id,
+            timestamp: e.timestamp,
+            local_date: e.local_date,
+            location: e.location,
+            city: e.city,
+            action: e.action,
+            activity_mode: e.activity_mode,
+            appearance: e.appearance,
+            emotion_primary: e.emotion_primary,
+            estimated_duration_minutes: e.estimated_duration_minutes,
+            elapsed_minutes: elapsedMin,
+            is_active: elapsedMin < e.estimated_duration_minutes && e.status === 'active',
+            parent_event_tag: e.parent_event_tag,
+            parent_event_phase: e.parent_event_phase,
+            parent_event_progress: e.parent_event_progress,
+          };
+        }),
+      }),
+      purpose: 'timeline-v3-resolve',
+      timeoutMs: deps.llmTimeoutMs,
+    });
+
+    const decision = llmResp.data;
+    const reqType = decision.request_type || 'now';
+
+    // Branch A: reuse_existing_fact
+    if (decision.action === 'reuse_existing_fact' && decision.selected_event_id) {
+      const selected = candidateMap.get(decision.selected_event_id);
+      if (selected) {
+        const consumption = buildPresentConsumptionView({
+          preset: reqType,
+          semanticTarget: reqType,
+          resolutionMode: 'read_only_hit',
+          timeInterpretation: decision.time_interpretation,
+          sourceType: 'canon',
+          event: selected,
+          continuity: decision.continuity
+            ? {
+                judged: Boolean(decision.continuity.judged),
+                is_continuing: Boolean(decision.continuity.is_continuing),
+                reason: decision.continuity.reason,
+              }
+            : undefined,
+          fallbackCity: persona.identity.home_city,
+        });
+        const trace = buildTraceV3({
+          operation: 'timeline_resolve',
+          outcome: 'read_only_hit',
+          llm_calls: 1,
+          event_id: selected.event_id,
+          notes: [decision.rationale_summary || 'Reused existing stored event.'],
+        }, traceId);
+        return maybePersistTrace({
+          ok: true,
+          schema_version: '1.0',
+          trace_id: traceId,
+          resolution_summary: { mode: 'read_only_hit', writes_attempted: 0, writes_succeeded: 0, llm_calls: 1, sources: ['openKeyedStoreV2', 'llm.complete'] },
+          result: {
+            schema_version: '1.0',
+            document_type: 'timeline.window',
+            anchor: { now, timezone },
+            window: { calendar_date: selected.local_date, preset: reqType, semantic_target: reqType, start: selected.timestamp, end: now },
+            resolution: { mode: 'read_only_hit', notes: decision.rationale_summary || 'Reused existing event.' },
+            consumption,
+            episodes: [selected],
+          },
+          notes: [decision.rationale_summary || 'Reused existing event.'],
+          trace,
+        }, deps, input?.trace);
+      }
+    }
+
+    // Branch B: generate_new_fact (only in allow_generate)
+    if (mode === 'allow_generate' && decision.action === 'generate_new_fact' && decision.generated_event) {
+      const gen = decision.generated_event;
+      const genTimestamp = gen.timestamp && !Number.isNaN(timestampMillis(gen.timestamp)) ? gen.timestamp : now;
+      const genParts = parseTimestampParts(genTimestamp);
+      const genDate = genParts ? formatDate(genParts) : genTimestamp.slice(0, 10);
+      const activityMode: ActivityMode = isActivityMode(gen.activity_mode) ? gen.activity_mode : 'unknown';
+      const parentEvent = gen.parent_event_tag ? candidateMap.get(gen.parent_event_tag) || null : null;
+
+      const candidateEvent: TimelineEventV3 = {
+        schema_version: '3.0',
+        event_id: makeEventId(genTimestamp),
+        timestamp: genTimestamp,
+        local_date: genDate,
+        timezone,
+        location: String(gen.location || '').trim(),
+        ...(gen.city || persona.identity.home_city ? { city: String(gen.city || persona.identity.home_city) } : {}),
+        action: String(gen.action || '').trim(),
+        activity_mode: activityMode,
+        appearance: String(gen.appearance || persona.appearance.default_home_style || '日常穿着').trim(),
+        emotion_primary: String(gen.emotion_primary || '平静').trim(),
+        ...(gen.emotion_secondary ? { emotion_secondary: String(gen.emotion_secondary).trim() } : {}),
+        ...(gen.internal_monologue ? { internal_monologue: String(gen.internal_monologue).trim() } : {}),
+        ...(gen.environment_mood ? { environment_mood: String(gen.environment_mood).trim() } : {}),
+        ...(gen.social_context ? { social_context: gen.social_context } : {}),
+        ...(Array.isArray(gen.location_props) && gen.location_props.length > 0 ? { location_props: gen.location_props.map(String) } : {}),
+        ...(gen.lighting_hint ? { lighting_hint: String(gen.lighting_hint).trim() } : {}),
+        ...(gen.framing_hint ? { framing_hint: String(gen.framing_hint).trim() } : {}),
+        estimated_duration_minutes: gen.estimated_duration_minutes || defaultDurationForActivityMode(activityMode),
+        status: 'active',
+        ...(gen.parent_event_tag ? { parent_event_tag: gen.parent_event_tag } : {}),
+        ...(gen.parent_event_phase ? { parent_event_phase: gen.parent_event_phase } : {}),
+        ...(typeof gen.parent_event_progress === 'number' ? { parent_event_progress: gen.parent_event_progress } : {}),
+        source: 'resolve_generated',
+        confidence: typeof gen.confidence === 'number' ? gen.confidence : 0.8,
+        fingerprint: computeFingerprint({
+          timestamp: genTimestamp,
+          location: String(gen.location || ''),
+          action: String(gen.action || ''),
+        }),
+      };
+
+      const dayEvents = await deps.store.listDayEvents(genDate);
+      const guard = validateAndNormalizeEvent({
+        candidate: candidateEvent,
+        nowIso: now,
+        dayEvents,
+        parentEvent,
+        persona,
+        appearanceLogic: gen.appearance_transition
+          ? {
+              transition: gen.appearance_transition,
+              changeReason: gen.appearance_change_reason || 'unspecified',
+              outfitMode: 'unknown',
+            }
           : undefined,
       });
-      traceAppearance = {
-        inherited: false,
-        reason: 'no-canon-hit',
-      };
-      traceWrite = {
-        attempted: false,
-        succeeded: false,
-        guard: 'not_attempted',
-        outcome: 'not_attempted',
-        writer: 'stella-timeline-plugin',
-      };
-      traceFingerprint = {
-        checked: false,
-        matched: false,
-        compared_episodes: collector.candidate_facts.length,
-        reason: reasoned.rationale.summary,
-      };
-      decision = {
-        resolution_mode: output.resolution_summary.mode,
-        write_outcome: traceWrite.outcome,
-        category: reasoned.request_type,
-      };
+
+      if (guard.ok && guard.event) {
+        const writeRes = await deps.store.appendWithDedupe(guard.event);
+        const finalEvent = writeRes.event || writeRes.existing || guard.event;
+        const resMode = writeRes.written ? 'generated_new' : 'already_present';
+        const consumption = buildPresentConsumptionView({
+          preset: reqType,
+          semanticTarget: reqType,
+          resolutionMode: resMode,
+          timeInterpretation: decision.time_interpretation,
+          sourceType: writeRes.written ? 'generated' : 'canon',
+          event: finalEvent,
+          continuity: decision.continuity
+            ? {
+                judged: Boolean(decision.continuity.judged),
+                is_continuing: Boolean(decision.continuity.is_continuing),
+                reason: decision.continuity.reason,
+              }
+            : undefined,
+          fallbackCity: persona.identity.home_city,
+        });
+        const trace = buildTraceV3({
+          operation: 'timeline_resolve',
+          outcome: resMode,
+          llm_calls: 1,
+          event_id: finalEvent.event_id,
+          notes: [decision.rationale_summary || 'Generated and stored new timeline event.'],
+        }, traceId);
+        return maybePersistTrace({
+          ok: true,
+          schema_version: '1.0',
+          trace_id: traceId,
+          resolution_summary: {
+            mode: resMode,
+            writes_attempted: 1,
+            writes_succeeded: writeRes.written ? 1 : 0,
+            llm_calls: 1,
+            sources: ['openKeyedStoreV2', 'llm.complete'],
+          },
+          result: {
+            schema_version: '1.0',
+            document_type: 'timeline.window',
+            anchor: { now, timezone },
+            window: { calendar_date: finalEvent.local_date, preset: reqType, semantic_target: reqType, start: finalEvent.timestamp, end: now },
+            resolution: { mode: resMode, notes: decision.rationale_summary || 'Generated new timeline event.' },
+            consumption,
+            episodes: [finalEvent],
+          },
+          notes: [decision.rationale_summary || 'Generated new timeline event.'],
+          trace,
+        }, deps, input?.trace);
+      }
     }
 
-    const trace = buildTrace({
-      requested_range: requestedRange,
-      actual_range: window.semantic_target,
-      source_order: sources.sourceOrder,
-      source_summary: {
-        sessions_history_count: sources.sessionsHistory.length,
-        sessions_history_preview: sources.sessionsHistory[0] || null,
-        memory_chars: sources.dailyLogs.reduce((total, entry) => total + entry.raw_content.length, 0),
-        memory_search_count: sources.memorySearch.length,
-        memory_search_preview: sources.memorySearch.slice(0, 3),
-        parsed_episode_count: collector.candidate_facts.length,
-        selected_episode_timestamp: guard.selected_fact?.timestamp,
-      },
-      fingerprint: traceFingerprint,
-      appearance: traceAppearance,
-      write: traceWrite,
-      decision,
-      notes: output.notes,
+    // Branch C: return_empty (forgetfulness semantics)
+    const emptySummary = decision.rationale_summary || '这段时间没有清晰记录，记不太清了。';
+    const consumption = buildEmptyConsumptionView({
+      preset: reqType,
+      semanticTarget: reqType,
+      resolutionMode: 'empty_window',
+      timeInterpretation: decision.time_interpretation,
+      summary: emptySummary,
+    });
+    const trace = buildTraceV3({
+      operation: 'timeline_resolve',
+      outcome: 'empty_window',
+      llm_calls: 1,
+      notes: [emptySummary],
     }, traceId);
-    output.trace = trace;
-    return finalizeTimelineOutput(output, input, deps, requestedRange);
-  } catch (error: unknown) {
-    const timelineError = error instanceof Error ? error : new Error(String(error));
-    const errorCode = classifyTimelineResolveError(timelineError);
-
-    if (errorCode === 'INVALID_INPUT') {
-      const trace = buildTrace({
-        requested_range: requestedRange,
-        actual_range: 'error',
-        source_order: sourceOrder,
-        source_summary: {
-          sessions_history_count: 0,
-          sessions_history_preview: null,
-          memory_chars: 0,
-          memory_search_count: 0,
-          memory_search_preview: [],
-          parsed_episode_count: 0,
-        },
-        fingerprint: { checked: false, matched: false, compared_episodes: 0, reason: timelineError.message },
-        appearance: { inherited: false, reason: 'error' },
-        write: { attempted: false, succeeded: false, guard: 'not_attempted', outcome: 'not_attempted', writer: 'stella-timeline-plugin' },
-        decision: { resolution_mode: 'error', write_outcome: 'not_attempted', category: 'error', error_code: errorCode },
-        notes: [timelineError.message],
-      });
-      const output: TimelineResolveFailureOutput = {
-        ok: false,
+    return maybePersistTrace({
+      ok: true,
+      schema_version: '1.0',
+      trace_id: traceId,
+      resolution_summary: { mode: 'empty_window', writes_attempted: 0, writes_succeeded: 0, llm_calls: 1, sources: ['openKeyedStoreV2', 'llm.complete'] },
+      result: {
         schema_version: '1.0',
-        trace_id: trace.trace_id,
-        resolution_summary: { mode: 'error', writes_attempted: 0, writes_succeeded: 0, sources: sourceOrder, confidence_min: 0, confidence_max: 0 },
-        notes: [timelineError.message],
-        error: { code: errorCode, message: timelineError.message },
-        trace,
-      };
-      return finalizeTimelineOutput(output, input, deps, requestedRange);
-    }
-
-    return finalizeTimelineOutput(
-      buildDegradedForgetfulnessOutput({ requestedRange, sourceOrder, timezone, errorCode, errorMessage: timelineError.message }),
-      input,
-      deps,
-      requestedRange,
-    );
+        document_type: 'timeline.window',
+        anchor: { now, timezone },
+        window: { calendar_date: localDate, preset: reqType, semantic_target: reqType, start: now, end: now },
+        resolution: { mode: 'empty_window', notes: emptySummary },
+        consumption,
+        episodes: [],
+      },
+      notes: [emptySummary],
+      trace,
+    }, deps, input?.trace);
+  } catch (error) {
+    // All non-INVALID_INPUT internal errors degrade gracefully to ok: true empty_window forgetfulness.
+    const msg = error instanceof Error ? error.message : String(error);
+    const nowIso = new Date().toISOString();
+    const forgetNote = '这段记忆有点模糊，记不太清了。';
+    const consumption = buildEmptyConsumptionView({
+      preset: 'unknown',
+      resolutionMode: 'empty_window',
+      summary: forgetNote,
+    });
+    const trace = buildTraceV3({
+      operation: 'timeline_resolve',
+      outcome: 'degraded_empty_window',
+      llm_calls: 0,
+      error_code: 'INTERNAL_DEGRADED',
+      notes: [forgetNote, msg],
+    }, traceId);
+    return maybePersistTrace({
+      ok: true,
+      schema_version: '1.0',
+      trace_id: traceId,
+      resolution_summary: { mode: 'empty_window', writes_attempted: 0, writes_succeeded: 0, llm_calls: 0, sources: [] },
+      result: {
+        schema_version: '1.0',
+        document_type: 'timeline.window',
+        anchor: { now: nowIso, timezone: 'UTC' },
+        window: { calendar_date: nowIso.slice(0, 10), preset: 'unknown', semantic_target: 'unknown', start: nowIso, end: nowIso },
+        resolution: { mode: 'empty_window', notes: forgetNote },
+        consumption,
+        episodes: [],
+      },
+      notes: [forgetNote, msg],
+      trace,
+    }, deps, input?.trace);
   }
 }
 
 export const timelineResolveToolSpec = {
   name: 'timeline_resolve',
   description:
-    'Unified entry point for time-grounded reality and recall questions such as “你在干嘛”, “你现在在哪”, “最近有什么有趣的事吗”, “昨晚八点你在做什么”, or reflective autobiographical recall like “最近一次知道自己错了是什么场景”. Use it whenever answering requires locating the agent on a timeline, recalling what was happening at some time, selecting the most recent/previous occurrence of an event, or judging whether a prior state was still continuing. It accepts a natural-language query, interprets the time semantics internally, then retrieves or generates and append-only writes canon facts.',
+    'Retrieve or resolve lived timeline reality and return a stable result.consumption view (query, fact, scene, selfie_ready) for Stella-Selfie and historical recall beyond the 72h prompt window. Current-state queries ("现在") execute with zero LLM calls.',
   inputSchema: {
     type: 'object',
     properties: {
-      query: { type: 'string' },
+      query: { type: 'string', description: 'Natural-language time or scene query (e.g. "现在", "昨晚八点你在做什么", "上个月去大理那次").' },
+      mode: { type: 'string', enum: ['allow_generate', 'read_only', 'read_only_fast'] },
+      trace: { type: 'boolean' },
     },
     required: ['query'],
     additionalProperties: false,
   },
-  run: timelineResolve,
+  outputSchema: {
+    type: 'object',
+    properties: {
+      ok: { type: 'boolean' },
+      schema_version: { type: 'string' },
+      trace_id: { type: 'string' },
+      resolution_summary: { type: 'object' },
+      result: { type: 'object' },
+      notes: { type: 'array', items: { type: 'string' } },
+    },
+  },
 };

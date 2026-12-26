@@ -33,7 +33,7 @@ export function formatTime(parts: TimestampParts): string {
   return `${String(parts.hour).padStart(2, '0')}:${String(parts.minute).padStart(2, '0')}:${String(parts.second).padStart(2, '0')}`;
 }
 
-export function formatTimestamp(parts: TimestampParts, includeOffset = true): string {
+function formatTimestamp(parts: TimestampParts, includeOffset = true): string {
   const base = `${formatDate(parts)}T${formatTime(parts)}`;
   return includeOffset && parts.offset ? `${base}${parts.offset}` : base;
 }
@@ -89,20 +89,58 @@ export function addMinutesToTimestampString(timestamp: string, deltaMinutes: num
   return formatTimestamp(out, true);
 }
 
-export function addHours(parts: TimestampParts, hoursToAdd: number): TimestampParts {
-  const date = new Date(Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second));
-  date.setUTCHours(date.getUTCHours() + hoursToAdd);
-  return {
-    year: date.getUTCFullYear(),
-    month: date.getUTCMonth() + 1,
-    day: date.getUTCDate(),
-    hour: date.getUTCHours(),
-    minute: date.getUTCMinutes(),
-    second: date.getUTCSeconds(),
-    offset: parts.offset,
-  };
-}
-
 export function dayOfWeek(parts: TimestampParts): number {
   return new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).getUTCDay();
+}
+
+export function formatTimestampInTimeZone(
+  date: Date,
+  preferredTimeZone?: string,
+): { now: string; timezone: string } {
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const hostTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const candidateTz = (preferredTimeZone || '').trim() || hostTz;
+
+  const formatForTz = (tz: string): { now: string; timezone: string } | null => {
+    try {
+      const dtf = new Intl.DateTimeFormat('en-CA', {
+        timeZone: tz,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      });
+      const parts = dtf.formatToParts(date);
+      const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+      const year = Number(get('year'));
+      const month = Number(get('month'));
+      const day = Number(get('day'));
+      let hour = Number(get('hour'));
+      if (hour === 24) hour = 0;
+      const minute = Number(get('minute'));
+      const second = Number(get('second'));
+      if (![year, month, day, hour, minute, second].every(Number.isFinite)) return null;
+
+      // Compute exact UTC offset in minutes by comparing local wall-clock treated as UTC against date.getTime()
+      const wallAsUtcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+      const offsetMinutes = Math.round((wallAsUtcMs - date.getTime()) / 60_000);
+      const sign = offsetMinutes >= 0 ? '+' : '-';
+      const abs = Math.abs(offsetMinutes);
+      const offsetStr = `${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
+      return {
+        now: `${year}-${pad2(month)}-${pad2(day)}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}${offsetStr}`,
+        timezone: tz,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  return formatForTz(candidateTz) ?? formatForTz(hostTz) ?? {
+    now: date.toISOString().replace(/\.\d{3}Z$/, '+00:00'),
+    timezone: 'UTC',
+  };
 }

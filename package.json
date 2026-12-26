@@ -1,7 +1,7 @@
 {
   "name": "stella-timeline-plugin",
-  "version": "2.10.0",
-  "description": "Native OpenClaw timeline plugin with a canonical timeline_resolve tool, bundled skill routing, and guarded append-only writes.",
+  "version": "3.0.0",
+  "description": "Native OpenClaw >=2026.12.21 timeline plugin with before_prompt_build direct injection, agent_end async extraction, openKeyedStoreV2 storage, Stella-Selfie visual consumption, and Zhuang-Yan v2.0 after_tool_call evolution.",
   "keywords": [
     "openclaw",
     "skill",
@@ -32,9 +32,8 @@
     "test": "node node_modules/jest/bin/jest.js --runInBand",
     "test:unit": "node node_modules/jest/bin/jest.js --runInBand",
     "test:smoke": "node ./scripts/run-openclaw-smoke.mjs",
-    "test:live-experience": "node ./scripts/run-openclaw-live-e2e.mjs",
+    "test:e2e": "node ./scripts/run-openclaw-smoke.mjs --with-e2e",
     "generate:holidays": "node ./scripts/generate-holidays.mjs",
-    "migrate:memory": "node ./scripts/migrate-existing-memory.mjs --apply",
     "setup:workspace": "node ./scripts/setup-openclaw-workspace.mjs",
     "doctor:workspace": "node ./scripts/doctor-openclaw-workspace.mjs",
     "sync:local-openclaw": "node ./scripts/sync-local-openclaw.mjs",
@@ -51,7 +50,7 @@
     "access": "public"
   },
   "peerDependencies": {
-    "openclaw": ">=2026.11.10"
+    "openclaw": ">=2026.12.21"
   },
   "peerDependenciesMeta": {
     "openclaw": {
@@ -62,7 +61,7 @@
     "@types/jest": "^30.0.0",
     "@types/node": "^25.x",
     "jest": "^30.x",
-    "openclaw": "2026.12.10",
+    "openclaw": "2026.12.21",
     "ts-jest": "^29.x",
     "typescript": "^6.x"
   },
@@ -71,11 +70,7 @@
     "dist",
     "bin",
     "scripts/doctor-openclaw-workspace.mjs",
-    "scripts/migrate-existing-memory.mjs",
     "scripts/setup-openclaw-workspace.mjs",
-    "scripts/workspace-contract.cjs",
-    "scripts/workspace-contract.mjs",
-    "templates",
     "skills",
     "openclaw.plugin.json",
     "LICENSE",
@@ -87,13 +82,13 @@
       "./dist/index.js"
     ],
     "compat": {
-      "pluginApi": ">=2026.11.10"
+      "pluginApi": ">=2026.12.21"
     },
     "install": {
-      "minHostVersion": ">=2026.11.10"
+      "minHostVersion": ">=2026.12.21"
     },
     "build": {
-      "openclawVersion": "2026.12.10"
+      "openclawVersion": "2026.12.21"
     }
   }
 }

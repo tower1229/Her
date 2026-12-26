@@ -2,7 +2,7 @@
 
 # OpenClaw Timeline 插件
 
-兼容 **OpenClaw `>=2026.11.10`**（plugin API 下限，允许更新的宿主）。当前 CI/smoke 宿主：**OpenClaw 2026.12.10**，**Node >=24**。需要 `hooks.allowConversationAccess` 与 `hooks.allowPromptModification`（自 OpenClaw 2026.11.10 起由 `allowPromptInjection` 重命名；宿主升级后请跑 `openclaw doctor --fix`）。升级时在原部署环境运行 setup，记录旧日志兼容时区 `legacyLogTimezone`；已有显式时区和 Hook 权限设置会保留。每日 Markdown 与普通 Agent 的 `memory_search` 继续共享；本插件不使用内部语义搜索工厂，Timeline 按既有规则使用日记和获准读取的会话记录。
+兼容 **OpenClaw `>=2026.12.21`**（plugin API 下限，允许更新的宿主）。当前 CI/smoke 宿主：**OpenClaw 2026.12.21**，**Node >=24**。需要 `hooks.allowConversationAccess` 与 `hooks.allowPromptModification`（`openclaw-timeline-setup` 或 `openclaw doctor --fix` 会自动从旧字段 `allowPromptInjection` 迁移）。Timeline 事件、主动问候状态与人设提取缓存均直接持久化在 OpenClaw 原生插件状态库（`openKeyedStoreV2`）中，不再生成每日 Markdown 日记（`memory/YYYY-MM-DD.md`），也不修改工作区 `AGENTS.md` / `SOUL.md` / `HEARTBEAT.md`。
 
 ![Her](./assets/Her.webp)
 
@@ -94,35 +94,24 @@ openclaw plugins enable stella-timeline-plugin
 npm exec --package=stella-timeline-plugin openclaw-timeline-setup -- --workspace ~/.openclaw/workspace
 ```
 
-当目标 workspace 就是你的 OpenClaw workspace 时，这条命令现在会默认完成整套接线：
+这条命令会仅修补 `~/.openclaw/openclaw.json`（或通过 `--openclaw-config` / `OPENCLAW_CONFIG_PATH` 指定的配置），不会改动 `AGENTS.md`、`SOUL.md`、`HEARTBEAT.md` 或 `memory/`：
 
-- 更新 `AGENTS.md` 和 `SOUL.md`
-- 创建 `HEARTBEAT.md`
-- 确保 `memory/` 存在
-- 自动补齐 `~/.openclaw/openclaw.json`，开启 heartbeat 和 `proactiveGreeting`
+- 启用 `stella-timeline-plugin`
+- 配置 `hooks.allowConversationAccess` 与 `hooks.allowPromptModification`（并自动迁移旧版 `allowPromptInjection`）
+- 清理已废弃的旧插件配置键
+- 传入 `--enable-proactive-greeting` 时，一并开启 `proactiveGreeting` 与 OpenClaw `heartbeat`
 
-如果你只想写 workspace 文件、不想改 `openclaw.json`，可以加 `--no-configure-openclaw`。
+如果你只想检查配置、不想改 `openclaw.json`，可以加 `--no-configure-openclaw`。
 
-如果你更喜欢手动编辑文件，也可以直接复制：
+如果你已经有 persona skill 产出的 `persona/PERSONA_PROFILE.md`，把它放在 workspace 根目录下的 `persona/` 文件夹中即可。Timeline 会零 LLM 自动读取它（文件更新后自动感知刷新），只有在它不存在时才退回 legacy 缓存（存于 `openKeyedStoreV2`）。搬家、换工作、长期作息变化等持久人设变更会在 `timeline_transition` 返回中发出标准 `persona_effect` 载荷，由 Persona Plugin 通过 OpenClaw 原生 `after_tool_call` 钩子自动原子回写。
 
-- `templates/AGENTS.fragment.md` 到 `AGENTS.md`
-- `templates/SOUL.fragment.md` 到 `SOUL.md`
-
-然后确认 canonical daily-log 目录已经存在，默认是 `memory/`。
-
-如果你已经有 persona skill 产出的 `persona/PERSONA_PROFILE.md`，把它放在 workspace 根目录下的 `persona/` 文件夹中即可。Timeline 会优先使用它；只有在它不存在时，才会退回 legacy persona 文件提取路径。legacy 提取缓存位于 `.timeline-cache/persona-contract/`。
-
-如果你要在非默认 workspace 上启用主动问候 v1，heartbeat bootstrap 仍然是显式 opt-in 的。先执行：
+如果你要启用主动问候（基于 OpenClaw 原生 `heartbeat_prompt_contribution` Hook 与 `openKeyedStoreV2` 状态，无需 `HEARTBEAT.md`），执行：
 
 ```bash
-npm run setup:workspace -- --with-heartbeat
+npm exec --package=stella-timeline-plugin openclaw-timeline-setup -- --workspace ~/.openclaw/workspace --enable-proactive-greeting
 ```
 
-或者手动复制：
-
-- `templates/HEARTBEAT.fragment.md` 到 `HEARTBEAT.md`
-
-然后再在 OpenClaw 配置里显式开启 heartbeat。对于默认 OpenClaw workspace，`openclaw-timeline-setup` 现在会自动补这段配置；其他 workspace 仍需手动配置：
+或者手动在 `~/.openclaw/openclaw.json` 中配置 OpenClaw heartbeat：
 
 ```json
 {
@@ -139,8 +128,6 @@ npm run setup:workspace -- --with-heartbeat
   }
 }
 ```
-
-如果你还希望 workspace 自检把主动问候 heartbeat bootstrap 也当成硬要求，可以执行 `npm run doctor:workspace -- --require-heartbeat`。
 
 ### 3. 直接开始聊天
 
@@ -170,7 +157,7 @@ npm run sync:local-openclaw
 - 构建最新 `dist/`
 - 同步到 `~/.openclaw/extensions/stella-timeline-plugin`
 - 刷新 `~/.openclaw/workspace/skills/timeline-skill`
-- 运行 workspace setup 升级 `SOUL.md`
+- 运行 workspace setup 刷新 `openclaw.json` 配置
 - 收紧插件与 skill 目录权限，避免因为权限过宽被 OpenClaw 拒绝加载
 
 ## 文档入口
@@ -181,7 +168,6 @@ npm run sync:local-openclaw
 - [Timeline 下游消费协议](./docs/timeline-consumption-protocol.md)
 - [LLM 与脚本职责边界](./docs/timeline-llm-runtime-boundary.md)
 - [PERSONA_PROFILE.md 规范](./docs/PERSONA_PROFILE.md)
-
-## 给维护者
-
-- [发布流程与发包说明](./docs/PUBLISHING.md)
+- [主动问候指南](./docs/proactive-greeting.md)
+- [Stella 三件套协同契约 v2](./docs/tri-component-contract-v2.md)
+- [测试与验证指南](./docs/testing-guide.md)

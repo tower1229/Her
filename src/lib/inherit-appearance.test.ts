@@ -1,44 +1,29 @@
 import { resolveAppearance } from './inherit-appearance';
-import { ParsedEpisode } from './types';
 
-describe('resolveAppearance', () => {
-  const dummyEpisodes: ParsedEpisode[] = [
-    {
-      timestamp: '2026-03-22 08:00:00',
-      location: 'bedroom',
-      action: 'waking up',
-      emotionTags: ['sleepy'],
-      appearance: 'pajamas',
-      parseLevel: 'A',
-      confidence: 1.0
-    }
+describe('resolveAppearance v3 (TC-06.1 & TC-06.2)', () => {
+  const sameDay = [
+    { timestamp: '2026-12-25T09:00:00+08:00', appearance: '浅色针织家居服' },
   ];
 
-  it('inherits appearance from the latest known same-day episode', () => {
-    const res = resolveAppearance(dummyEpisodes, 'casual clothes');
-    expect(res.appearance).toBe('pajamas');
-    expect(res.overridden).toBe(false);
-    expect(res.transition).toBe('unknown');
+  it('inherits same-day appearance when no outfit change is required', () => {
+    const res = resolveAppearance(sameDay, '黑色西装', {
+      transition: 'inherit',
+      changeReason: 'same_day_continuation',
+      outfitMode: 'casual_home',
+    });
+    expect(res.appearance).toBe('浅色针织家居服');
+    expect(res.changeExpected).toBe(false);
+    expect(res.sourceEventTimestamp).toBe('2026-12-25T09:00:00+08:00');
   });
 
-  it('keeps the LLM-provided appearance when no earlier same-day appearance exists', () => {
-    const emptyEpisodes: ParsedEpisode[] = [];
-    const res = resolveAppearance(emptyEpisodes, 'sportswear');
-    expect(res.appearance).toBe('sportswear');
-    expect(res.overridden).toBe(true);
-    expect(res.reason).toContain('LLM-provided');
-  });
-
-  it('keeps the generated appearance when scene semantics require an outfit change', () => {
-    const res = resolveAppearance(dummyEpisodes, 'sportswear', {
+  it('allows outfit change when driven by exercise/bath/sleep/formal_outing', () => {
+    const res = resolveAppearance(sameDay, '轻便运动装', {
       transition: 'change_required',
       changeReason: 'exercise',
       outfitMode: 'sportswear',
     });
-
-    expect(res.appearance).toBe('sportswear');
-    expect(res.overridden).toBe(true);
-    expect(res.reason).toContain('transition required');
-    expect(res.sourceEpisodeTimestamp).toBe('2026-03-22 08:00:00');
+    expect(res.appearance).toBe('轻便运动装');
+    expect(res.changeExpected).toBe(true);
+    expect(res.changeReason).toBe('exercise');
   });
 });

@@ -1,8 +1,8 @@
 {
   "id": "stella-timeline-plugin",
   "name": "Stella Timeline Plugin",
-  "version": "2.10.0",
-  "description": "OpenClaw timeline runtime with canonical timeline_resolve and timeline_transition, LLM-based temporal reasoning, and guarded append-only writes.",
+  "version": "3.0.0",
+  "description": "OpenClaw >=2026.12.21 timeline runtime with openKeyedStoreV2 storage, before_prompt_build direct injection, agent_end async extraction, Stella-Selfie visual consumption, and Zhuang-Yan v2.0 after_tool_call evolution.",
   "categories": [
     "memory"
   ],
@@ -24,69 +24,45 @@
       "enableTrace": {
         "type": "boolean",
         "default": true,
-        "description": "Whether Timeline writes trace records for each runtime execution."
+        "description": "Whether Timeline writes trace records for runtime executions."
       },
       "traceLogPath": {
         "type": "string",
-        "description": "Optional trace log path. Relative paths are resolved from the workspace."
-      },
-      "canonicalMemoryRoot": {
-        "type": "string",
-        "description": "Root directory for canonical timeline daily logs. Relative paths are resolved from the workspace."
+        "description": "Optional trace log file path."
       },
       "enablePromptTimelineContext": {
         "type": "boolean",
         "default": true,
-        "description": "Whether to inject timeline prompt context through before_prompt_build."
+        "description": "Whether to inject active timeline and recent 72h context via before_prompt_build."
       },
-      "promptTimelineLookbackDays": {
+      "promptTimelineLookbackHours": {
         "type": "integer",
-        "default": 7,
-        "description": "How many days read_only_fast and prompt timeline context may look back for still-active macro events."
+        "default": 72,
+        "description": "Hours of recent timeline events injected into before_prompt_build."
       },
       "promptTimelineMacroThresholdMinutes": {
         "type": "integer",
         "default": 120,
-        "description": "Duration threshold above which an active fact is treated as macro background rather than an instantaneous scene."
+        "description": "Duration threshold above which an active event is treated as a macro background event."
       },
-      "promptTimelineDirectCurrentStateAnswers": {
+      "enableAsyncExtraction": {
         "type": "boolean",
         "default": true,
-        "description": "Whether active_instant prompt context may authorize direct answers for current-state questions without a full timeline_resolve call."
+        "description": "Whether agent_end asynchronously extracts newly stated lived events via api.runtime.llm.complete."
       },
-      "reasonerTimeoutMs": {
+      "llmTimeoutMs": {
         "type": "integer",
-        "default": 90000,
-        "description": "Timeout for the internal timeline reasoner subagent, in milliseconds."
-      },
-      "reasonerSessionPrefix": {
-        "type": "string",
-        "default": "timeline-reasoner",
-        "description": "Session key prefix used for the internal timeline reasoner subagent."
-      },
-      "reasonerMessageLimit": {
-        "type": "integer",
-        "default": 24,
-        "description": "Maximum number of messages retained when reading the internal reasoner transcript."
-      },
-      "sessionHistoryLimit": {
-        "type": "integer",
-        "default": 12,
-        "description": "Maximum number of current-session messages retained by the collector."
-      },
-      "memorySearchMaxResults": {
-        "type": "integer",
-        "default": 6,
-        "description": "Reserved; this plugin does not use an internal semantic-search factory and falls back to daily logs / session history."
+        "default": 45000,
+        "description": "Timeout for internal api.runtime.llm.complete calls, in milliseconds."
       },
       "proactiveGreeting": {
         "type": "object",
-        "description": "Configuration for the proactive greeting engagement loop.",
+        "description": "Configuration for proactive greeting v3 (OpenClaw Automations / heartbeat_prompt_contribution, no HEARTBEAT.md).",
         "properties": {
           "enabled": {
             "type": "boolean",
             "default": false,
-            "description": "Enable the proactive greeting flow."
+            "description": "Enable proactive greeting."
           },
           "idleThresholdHours": {
             "type": "integer",
@@ -98,11 +74,6 @@
             "default": 24,
             "description": "Hard throttle between successful proactive greetings."
           },
-          "minHoursSinceNonSocialOutbound": {
-            "type": "integer",
-            "default": 6,
-            "description": "Reserved for future controlled non-social outbound throttles; ignored by proactive greeting v1."
-          },
           "unansweredPenaltyThreshold": {
             "type": "integer",
             "default": 2,
@@ -113,11 +84,6 @@
             "default": 72,
             "description": "Idle threshold after the unanswered penalty activates."
           },
-          "sessionKey": {
-            "type": "string",
-            "default": "proactive-greeting",
-            "description": "Legacy fallback session key for pending sends created before dynamic heartbeat session tracking."
-          },
           "pendingSendTimeoutMinutes": {
             "type": "integer",
             "default": 20,
@@ -127,13 +93,23 @@
             "type": "boolean",
             "default": true,
             "description": "Block proactive greeting sends when the workspace appears to serve multiple contacts."
+          },
+          "activeHoursStart": {
+            "type": "string",
+            "default": "09:00",
+            "description": "Local daytime window start (HH:MM)."
+          },
+          "activeHoursEnd": {
+            "type": "string",
+            "default": "21:30",
+            "description": "Local daytime window end (HH:MM)."
+          },
+          "userTimezone": {
+            "type": "string",
+            "description": "Optional IANA timezone override for daytime window evaluation."
           }
         },
         "additionalProperties": false
-      },
-      "legacyLogTimezone": {
-        "type": "string",
-        "description": "IANA timezone for existing daily-log timestamps without offsets; setup captures the deployment timezone."
       }
     },
     "additionalProperties": false

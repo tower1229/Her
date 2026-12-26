@@ -4,6 +4,37 @@ export function inferCountryFromOffset(offset?: string): HolidayCountryCode {
   return offset === '+08:00' ? 'CN' : 'US';
 }
 
+export function resolveCountryCodeFromPersona(
+  homeCountry?: string,
+  offset?: string,
+): HolidayCountryCode {
+  const raw = (homeCountry || '').trim().toLowerCase();
+  if (raw) {
+    if (/^(cn|chn|china|中国|中华)/.test(raw)) return 'CN';
+    if (/^(us|usa|united states|america|美国)/.test(raw)) return 'US';
+  }
+  return inferCountryFromOffset(offset);
+}
+
+const SOUTHERN_COUNTRIES = new Set(['au', 'australia', '澳大利亚', 'nz', 'new zealand', '新西兰', 'ar', 'argentina', 'cl', 'chile', 'za', 'south africa', 'br', 'brazil']);
+
+export function resolveHemisphereFromPersona(
+  homeCountry?: string,
+  homeTimezone?: string,
+  offset?: string,
+): 'northern' | 'southern' {
+  const country = (homeCountry || '').trim().toLowerCase();
+  if (country && SOUTHERN_COUNTRIES.has(country)) return 'southern';
+  const tz = (homeTimezone || '').trim().toLowerCase();
+  if (/^(australia\/|pacific\/auckland|america\/argentina|america\/santiago|africa\/johannesburg)/.test(tz)) {
+    return 'southern';
+  }
+  if (/^(asia\/|europe\/|america\/new_york|america\/los_angeles|america\/chicago|america\/toronto)/.test(tz)) {
+    return 'northern';
+  }
+  return inferHemisphere(offset);
+}
+
 /**
  * Known IANA-style offsets that strongly correlate with southern-hemisphere locales
  * (Australia, New Zealand, Pacific, southern South America). Ambiguous offsets

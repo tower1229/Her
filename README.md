@@ -2,7 +2,7 @@
 
 # OpenClaw Timeline Plugin
 
-Compatible with **OpenClaw `>=2026.11.10`** (plugin API floor; newer hosts are allowed). Current CI/smoke host: **OpenClaw 2026.12.10**, **Node >=24**. Requires `hooks.allowConversationAccess` and `hooks.allowPromptModification` (renamed from `allowPromptInjection` in OpenClaw 2026.11.10—run `openclaw doctor --fix` after host upgrades). Upgrade setup on the original deployment host to capture `legacyLogTimezone`; existing explicit timezone and Hook policy settings are preserved. Daily Markdown and the normal Agent `memory_search` entry point remain shared. This plugin does not use an internal semantic-search factory; Timeline continues with daily logs and permitted session history.
+Compatible with **OpenClaw `>=2026.12.21`** (plugin API floor; newer hosts are allowed). Current CI/smoke host: **OpenClaw 2026.12.21**, **Node >=24**. Requires `hooks.allowConversationAccess` and `hooks.allowPromptModification` (automatically migrated from `allowPromptInjection` by `openclaw-timeline-setup` or `openclaw doctor --fix`). Timeline events, engagement state, and persona cache are stored natively in OpenClaw's plugin state store (`openKeyedStoreV2`), without creating daily Markdown logs (`memory/YYYY-MM-DD.md`) or patching `AGENTS.md` / `SOUL.md` / `HEARTBEAT.md`.
 
 ![Her](./assets/Her.webp)
 
@@ -93,35 +93,24 @@ Recommended:
 npm exec --package=stella-timeline-plugin openclaw-timeline-setup -- --workspace ~/.openclaw/workspace
 ```
 
-When the target workspace matches your OpenClaw workspace, this command now does the full wiring by default:
+This command patches `~/.openclaw/openclaw.json` (or the path passed via `--openclaw-config` / `OPENCLAW_CONFIG_PATH`) without touching `AGENTS.md`, `SOUL.md`, `HEARTBEAT.md`, or `memory/`:
 
-- updates `AGENTS.md` and `SOUL.md`
-- creates `HEARTBEAT.md`
-- ensures `memory/`
-- patches `~/.openclaw/openclaw.json` so heartbeat and `proactiveGreeting` are enabled
+- enables `stella-timeline-plugin`
+- configures `hooks.allowConversationAccess` and `hooks.allowPromptModification` (and migrates legacy `allowPromptInjection`)
+- cleans up deprecated legacy plugin config keys
+- optionally enables `proactiveGreeting` + OpenClaw `heartbeat` when you pass `--enable-proactive-greeting`
 
-If you only want workspace files without touching `openclaw.json`, pass `--no-configure-openclaw`.
+If you only want to inspect/validate without touching `openclaw.json`, pass `--no-configure-openclaw`.
 
-If you prefer to edit by hand, copy:
+If you already have `persona/PERSONA_PROFILE.md`, place it under the workspace root `persona/` directory. Timeline reads it automatically (zero LLM, auto-refreshed on file updates) and caches legacy fallback extractions in OpenClaw's plugin state store (`openKeyedStoreV2`). Durable persona changes (such as relocation or career change) are emitted in `timeline_transition` results (`persona_effect`) for Persona Plugin's `after_tool_call` listener to apply atomically.
 
-- `templates/AGENTS.fragment.md` → `AGENTS.md`
-- `templates/SOUL.fragment.md` → `SOUL.md`
-
-Then ensure your canonical daily-log directory exists. The default is `memory/`.
-
-If you already have `persona/PERSONA_PROFILE.md`, place it under the workspace root `persona/` directory. Timeline will prefer it automatically. Legacy extraction cache files live under `.timeline-cache/persona-contract/`.
-
-For proactive greeting v1 on a non-default workspace, heartbeat bootstrap is still opt-in. Run:
+To enable proactive greeting (driven by OpenClaw's `heartbeat_prompt_contribution` hook and `openKeyedStoreV2` state, with no `HEARTBEAT.md` needed), run:
 
 ```bash
-npm run setup:workspace -- --with-heartbeat
+npm exec --package=stella-timeline-plugin openclaw-timeline-setup -- --workspace ~/.openclaw/workspace --enable-proactive-greeting
 ```
 
-Or copy:
-
-- `templates/HEARTBEAT.fragment.md` → `HEARTBEAT.md`
-
-Then add explicit OpenClaw heartbeat config. On the default OpenClaw workspace, `openclaw-timeline-setup` now patches `openclaw.json` for you; otherwise configure:
+Or configure OpenClaw's heartbeat explicitly in `~/.openclaw/openclaw.json`:
 
 ```json
 {
@@ -138,8 +127,6 @@ Then add explicit OpenClaw heartbeat config. On the default OpenClaw workspace, 
   }
 }
 ```
-
-When you want workspace validation to enforce the proactive heartbeat bootstrap too, run `npm run doctor:workspace -- --require-heartbeat`.
 
 ### 3. Start chatting
 
@@ -168,7 +155,7 @@ It will:
 - build the latest `dist/`
 - sync into `~/.openclaw/extensions/stella-timeline-plugin`
 - refresh `~/.openclaw/workspace/skills/timeline-skill`
-- rerun workspace setup so `SOUL.md` stays upgraded
+- rerun workspace setup so `openclaw.json` stays configured
 - tighten permissions so OpenClaw does not reject the plugin for being too broadly writable
 
 ## Documentation
@@ -179,7 +166,6 @@ Core references:
 - [Timeline consumption protocol](./docs/timeline-consumption-protocol.md)
 - [LLM vs runtime responsibilities](./docs/timeline-llm-runtime-boundary.md)
 - [PERSONA_PROFILE.md specification](./docs/PERSONA_PROFILE.md)
-
-## For maintainers
-
-- [Publishing & release](./docs/PUBLISHING.md)
+- [Proactive greeting guide](./docs/proactive-greeting.md)
+- [Tri-component contract v2](./docs/tri-component-contract-v2.md)
+- [Testing & verification guide](./docs/testing-guide.md)

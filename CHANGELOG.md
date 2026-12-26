@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.0.0]
+
+- **OpenClaw `>=2026.12.21` 原生架构升级（路线 B）**：全面迁至 `definePluginEntry`、`openKeyedStoreV2`（`timeline-events-v3` / `timeline-engagement-v3` / `timeline-persona-cache-v3`）与单次 `api.runtime.llm.complete`（禁止 `model` 覆盖，自动支持 direct → isolated 回退）；彻底移除 v2 多层 Subagent 编排、每日 Markdown 日记（`memory/YYYY-MM-DD.md`）、`HEARTBEAT.md`、`.timeline-cache/` 及侵入式 `AGENTS.md`/`SOUL.md` 模板修补。
+- **6 个 Typed Hooks 与意图分层热路径**：
+  - `before_prompt_build`（严格零 LLM）：闲聊/打招呼仅注入静默背景原则与 `[TIMELINE_SILENT_BACKGROUND]`；时间/场景/穿搭/自拍/状态切换问句注入完整 `[TIMELINE_V3_CONTEXT]`（含 `[TIMELINE_ACTIVE_SCENE]`、近 72h 摘要、世界节律、人设锚点与对话粘性）。
+  - `agent_end`（`KeyedAsyncQueue` 同会话串行）：后台调用 `api.runtime.llm.complete`（utility 模式、`reasoning: 'off'`、`maxTokens: 600`、22s 上限）异步沉淀隐式生活事实与视觉细节，经 `event_guard` 校验写入 `openKeyedStoreV2` 并截断旧活跃事件。
+  - `after_tool_call`（`matcher: ['persona_commit_initialization', 'persona_rebuild_managed_profile']`）：消费 `Zhuang-Yan v2.0` 的 `persona_lifecycle_v2` 建档/重建事件，零 LLM 按角色时区与默认环境/家居穿搭初始化首条活跃时间线事件。
+  - `heartbeat_prompt_contribution` / `message_received` / `message_sent`：主动问候 v3 状态机（CAS 并发安全、睡眠/洗澡避让、Persona 睡眠窗与 `closeness_preference` 频控倍率、单用户守卫、opt-out/opt-in、pending 超时自愈）。
+- **三件套协同契约 v2（C-1）**：
+  - `timeline_transition` 支持 6 域封闭演化 Patch（`relocation`、`career_change`、`durable_rhythm_change`、`appearance_style_shift`、`living_environment_change`、`durable_habit_change`），通过 `after_tool_call_v2` 标准化 `persona_effect` 载荷与确定性 `sha256` 摘要供 `Zhuang-Yan v2.0` 原子消费。
+  - `timeline_resolve` 当前态 / `read_only_fast` 零 LLM 毫秒级返回 `result.consumption.{query, fact, scene, selfie_ready}`（持久化光线/构图/道具/宏观阶段），支持 `Stella-Selfie` v2.1+ 直接消费与 `[TIMELINE_ACTIVE_SCENE]` 零工具复用。
+- **非独占记忆与指令扩展**：注册 `registerMemoryPromptSupplement`、`registerMemoryCorpusSupplement`、会话扩展 `timeline_active` 及零 LLM `/timeline` 状态指令；CLI `openclaw-timeline-setup` / `openclaw-timeline-doctor` 仅维护 `openclaw.json`（含 `--enable-proactive-greeting` 同步配置 `heartbeat`），零工作区文件污染。
+
 ## [2.10.0]
 
 - **OpenClaw 兼容策略**：`openclaw.compat.pluginApi` / `install.minHostVersion` / peer 改为 `>=2026.11.10` 下限（官方 semver floor），不再钉死单一宿主版本；允许更新的 OpenClaw。

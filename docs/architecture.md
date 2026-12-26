@@ -1,198 +1,90 @@
-# Her Timeline 系统架构说明
+# Her v3.0 系统架构说明
 
-> 状态：当前有效
-> 目的：描述 Timeline 在 persona contract 升级后的主流程、数据边界与成功出口
-
----
-
-## 1. 系统定位
-
-Timeline 是 OpenClaw 的时间现实层。
-
-它的职责是：
-
-- 统一解析时间语义问题
-- 按优先级检索或生成事实
-- 将认定成立的事实写入 canon
-- 为聊天层和下游 skill 提供稳定的结构化消费结果
-
-一句话边界：
-
-> LLM 负责理解、判断与组织；脚本负责约束、验证与执行。
+> 版本：`3.0.0`
+> 宿主基线：**OpenClaw `>=2026.12.21`**（Node `>=24`）
+> 核心边界：**LLM 负责理解、表达与语义提取；脚本负责约束、验证、持久化与状态机。**
 
 ---
 
-## 2. 主流程总览
+## 1. 系统定位与经典 Stella 三件套协同
+
+Her（`stella-timeline-plugin`）是 OpenClaw 的原生时间现实层与主动陪伴引擎。它与另外两个独立项目共同构成完整的经典 Stella 体验：
+
+```mermaid
+flowchart LR
+    ZY["Zhuang-Yan\n(persona-plugin + persona-skill)\n她是谁：受管静态人格档案"]
+    HER["Her v3.0\n(stella-timeline-plugin)\n她在经历什么：动态时间现实与主动陪伴"]
+    SS["Stella-Selfie\n(stella-selfie)\n她此刻长什么样：人脸一致的场景出图"]
+
+    ZY -->|"正向：persona/PERSONA_PROFILE.md -> PersonaContractV1\n+ after_tool_call (persona_lifecycle_v2 建档冷启动)"| HER
+    HER -->|"反向：after_tool_call_v2\n(timeline_transition 6 域封闭 persona_effect)"| ZY
+    HER -->|"视觉锚点：timeline_resolve -> result.consumption.{selfie_ready, scene}\n+ before_prompt_build [TIMELINE_ACTIVE_SCENE]"| SS
+    ZY -.->|"IDENTITY.md (Avatar / AvatarsDir / Home City)"| SS
+```
+
+---
+
+## 2. 运行时双轨数据流（路线 B）
+
+v3.0 彻底移除了 v2 时代的多层 Subagent 串行会话编排与 `memory/YYYY-MM-DD.md` 文本日记，转为**热路径零 LLM 直推 + 后台异步沉淀 + 结构化原生存储**：
 
 ```mermaid
 flowchart TD
-    User["用户问题 / 指令"]
-    Persona["loadTimelinePersonaContractFromWorkspace()"]
-    Planner["LLM Query / Transition Planner"]
-    Window["resolveWindow()"]
-    Sources["collectSources() / collectActiveFacts()"]
-    Collector["buildTimelineCollectorOutput()"]
-    Reasoner["LLM Reasoner / Transition Planner"]
-    Guard["validateTimelineReasonerOutput()"]
-    Writer["executeGeneratedWrite() / truncateEpisodeDuration()"]
-    Output["TimelineResolveSuccessOutput / TransitionOutput"]
-    PersonaSubagent["Persona Skill Update Call"]
-
-    User --> Planner
-    Persona --> Sources
-    Planner --> Window
-    Window --> Sources
-    Sources --> Collector
-    Collector --> Reasoner
-    Reasoner --> Guard
-    Guard --> Writer
-    Guard --> Output
-    Writer --> Output
-    Output -.->|requires_persona_update| PersonaSubagent
+    U["用户消息"] --> MR["typed hook: message_received\n更新 engagement_state (CAS)"]
+    MR --> BPB["before_prompt_build (严格零 LLM，意图分层)\n普通闲聊：prependSystemContext (静默背景原则 + SILENT_BACKGROUND)\n时间/场景/自拍：+ prependContext (活跃态 / 视觉锚点 / 近72h / 世界节律 / 人设)"]
+    BPB --> MAIN["主模型推理 (90% 日常问句单轮直答，0 工具)"]
+    MAIN -.->|"历史深查 / 自拍调用"| TR["timeline_resolve\n当前态 0 LLM 秒回 consumption\n历史/宏观细化单次 llm.complete"]
+    MAIN -.->|"显式状态迁移"| TT["timeline_transition\n结构化 0 LLM / 自然语言单次 llm.complete\n截断旧事件 + 可选 persona_effect (after_tool_call_v2 6 域封闭演化)"]
+    MAIN --> REPLY["返回用户回复"]
+    REPLY --> AE["agent_end (KeyedAsyncQueue 串行)\n后台 api.runtime.llm.complete 提取隐式事实与视觉细节\n经 event_guard 校验写入 openKeyedStoreV2"]
+    AE -->|"下一轮自动命中"| BPB
 ```
 
 ---
 
-## 3. 核心流程分支
+## 3. 原生持久化存储（`openKeyedStoreV2`）
 
-### 3.1 状态查询流程 (timeline_resolve)
-标准的 T-Reality 和场景获取流程。参考第 2 节。
+v3.0 不再读写任何 `memory/YYYY-MM-DD.md`、`memory/engagement_state.json`、`HEARTBEAT.md` 或 `.timeline-cache/` 散落文件，全部运行态收纳进 OpenClaw 宿主 `api.runtime.state.openKeyedStoreV2({ retention: 'retained' })`：
 
-### 3.2 场景迁移流程 (timeline_transition)
-处理用户发出的物理状态变更指令。
-
-```mermaid
-flowchart TD
-    D["User Directive"] --> P["Transition Planner (Subagent)"]
-    P --> |Interrupt| T["truncateEpisodeDuration()"]
-    P --> |Insert| W["writeEpisode()\n(Parent Tracking)"]
-    P --> |Reject| R["Return Rejection Reason"]
-    T --> W
-    W --> Signal["requires_persona_update?"]
-    Signal --> |Yes| PS["Subagent: 调用 persona skill 更新"]
-    PS --> End["Done"]
-    Signal --> |No| End
-```
+| Namespace | Key 规范 | 职责 |
+|---|---|---|
+| `timeline-events-v3` | `evt:<isoUtc>:<event_id>` | 结构化 `TimelineEventV3`（支持 `entriesInKeyRange` 字典序范围查询、7 天宏观回溯、秒级时长截断、幂等去重） |
+| `timeline-engagement-v3` | `engagement:<workspaceHash>` | 主动问候运行态（`observe` + `compareAndApply` 原子 CAS 并发安全） |
+| `timeline-persona-cache-v3` | `legacy:<sourceHash>:...` | 无 `PERSONA_PROFILE.md` 时的 legacy 三文件抽取缓存 |
 
 ---
 
-## 4. Persona Ingestion 层
+## 4. OpenClaw `2026.12.21+` 原生扩展点
 
-Timeline 内部只承认一种 persona 真相：`PersonaContractV1`。
+入口 [index.ts](../index.ts) 使用官方 `definePluginEntry`，通过 [openclaw_plugin_runtime.ts](../src/runtime/openclaw_plugin_runtime.ts) 注册：
 
-加载顺序：
-
-1. `persona/PERSONA_PROFILE.md`
-2. legacy `SOUL.md` / `MEMORY.md` / `IDENTITY.md`
-3. empty/default contract
-
-规则：
-
-- 若存在 `PERSONA_PROFILE.md`，直接脚本化解析为 `PersonaContractV1`
-- 若不存在，则通过独立的 legacy extraction LLM 从旧三文件提取同一份 contract
-- legacy extraction 有缓存，目录默认位于 `.timeline-cache/persona-contract/`
-- 下游不再消费旧式三段 persona 文本
+- **2 个工具**（均声明 `outputSchema`）：`timeline_resolve`、`timeline_transition`
+- **6 个 typed hooks**：`before_prompt_build`、`agent_end`、`heartbeat_prompt_contribution`、`after_tool_call`（`matcher: ['persona_commit_initialization', 'persona_rebuild_managed_profile']`）、`message_received`、`message_sent`
+- **非独占记忆扩展**（不占用排他的 `memory` / `contextEngine` slot）：
+  - `api.registerMemoryPromptSupplement`（替代侵入式改写 `AGENTS.md`/`SOUL.md`）
+  - `api.registerMemoryCorpusSupplement`（向宿主记忆语料补充结构化时间线）
+- **会话与指令扩展**：
+  - `api.session.state.registerSessionExtension('timeline_active')`
+  - `api.registerCommand('timeline')`（零 LLM 实时查看当前状态）
 
 ---
 
-## 4. 数据源收集层
+## 5. 模块分层
 
-```mermaid
-flowchart TD
-    CS["collectSources()"]
-    SH["sessionsHistory"]
-    MG["memoryGet()"]
-    MS["memorySearch()"]
-    PC["personaContext()\nPersonaContractV1"]
-    CC["conversationContext()"]
-
-    CS --> SH
-    CS --> MG
-    CS --> MS
-    CS --> PC
-    CS --> CC
-```
-
-事实优先级：
-
-1. 当前 / 近邻会话硬事实
-2. 已落盘 canon daily log
-3. 语义记忆搜索
-4. persona contract
-
-其中 persona contract 只指导生成与合理性判断，不能改写已经成立的时间事实。
+| 目录 | 职责 |
+|---|---|
+| `src/storage/` | `KeyedStoreV2Like` 适配层、`TimelineEventStore`、可选 JSONL `trace_log` |
+| `src/core/` | `world_rhythm`（节律/节假日/季节/自定义作息）、`consumption_view`（视觉消费协议）、`event_guard`（合法性/外观/防递归/多样性）、`prompt_context`、`conversation_context`、`trace` |
+| `src/persona/` | `PERSONA_PROFILE.md` 零 LLM 解析、legacy 抽取与缓存、`Zhuang-Yan` `after_tool_call_v2` 6 域封闭 Patch 规范化、摘要与载荷构建 |
+| `src/tools/` | `timeline_resolve`（零 LLM 当前态 + Token 历史召回 + 单次 `llm.complete`）、`timeline_transition`（零 LLM 结构化 + 单次 `llm.complete` + `after_tool_call_v2` `persona_effect` 发射） |
+| `src/runtime/` | `llm_json_client`（`api.runtime.llm.complete` 封装）、`background_extractor`（`agent_end` 隐式提取）、`persona_lifecycle_hook`（`after_tool_call` 建档/重建冷启动首条时间线初始化）、`openclaw_plugin_runtime` |
+| `src/engagement/` | 主动问候 v3 状态机、判定引擎（含睡眠/洗澡避让）与 typed hooks |
 
 ---
 
-## 5. Collector 输出结构
+## 6. 关联兄弟项目协同现状与后续方向
 
-```text
-TimelineCollectorOutput
-├── request              { user_query, mode }
-├── anchor               { now, timezone }
-├── window               { query_range, semantic_target, collection_scope, start, end, calendar_dates }
-├── hard_facts           { sessions_history[] }
-├── canon_memory         { daily_logs[] }
-├── semantic_memory      { memory_search[] }
-├── persona_context      { contract, available_sources, should_constrain_generation }
-├── world_context        { time_band, season, hemisphere, holidays, ... }
-├── conversation_context { is_recently_active, should_prefer_continuity, ... }
-└── candidate_facts      CollectedTimelineFact[]
-```
+三件套冻结契约详见 [Stella 三件套协同契约 v2](./tri-component-contract-v2.md)：
 
-关键约束：
-
-- `persona_context.contract` 是下游唯一可消费的人设输入
-- collector、reasoner、guard、output builder 都不应再从 persona 文本二次提字段，也不应依赖旧式三段 persona 文本接口
-
----
-
-## 6. Reasoner 与 Guard
-
-Reasoner 负责：
-
-- 判断是否命中已有事实
-- 判断是否需要生成
-- 判断连续性是否成立
-- 给出结构化决策
-
-Guard 负责：
-
-- 校验 reasoner 输出结构
-- 校验 selected fact 是否真实存在
-- 校验生成结果是否允许写盘
-
-Guard 不负责补推理，也不负责自行从候选池里挑答案。
-
----
-
-## 7. 成功出口
-
-Timeline 成功结果只有三类：
-
-1. `reuse_existing_fact`
-2. `generate_new_fact`
-3. `return_empty`
-
-写盘路径只发生在 `generate_new_fact` 且 guard 允许的情况下。
-
----
-
-## 8. Persona Contract 升级后的关键收益
-
-- persona 来源兼容被收敛在 ingestion 边界，不再污染下游
-- `PERSONA_PROFILE.md` 可以直接与 persona skill 对齐
-- legacy 兼容被缓存化，不需要每次都重新解析
-- 下游不再依赖旧式三段 persona 字符串接口
-
----
-
-## 9. 禁止退回的旧模式
-
-以下模式不应再出现在代码或文档中：
-
-- 旧的 core-files 入口命名
-- 旧的 Timeline core context 类型
-- 让下游直接依赖三段 persona 文本字段
-- 从 persona prose 中再抽 `home_city` 等字段
-- 把 retrieval units 当成 Timeline persona runtime 协议的一部分
+- **Stella-Selfie（`v2.1+`）**：已落地消费 Her v3 `before_prompt_build` 注入的 `[TIMELINE_ACTIVE_SCENE]`（稀疏自拍免二次调用 `timeline_resolve`）、完整消费 `result.consumption.scene` 持久化视觉字段与 `PERSONA_PROFILE.md` 审美先验，并支持建档期初代定妆照生成；后续可进一步探索通过 `generateForPlugin` 与主动陪伴联动随手拍。
+- **Zhuang-Yan（`v2.0+`）**：已完成 `openKeyedStoreV2` 权威存储、`PERSONA_PROFILE.md` 扩展导出、`persona_lifecycle_v2` 建档/重建冷启动事件发射，以及通过 OpenClaw 原生 `after_tool_call`（`matcher: ['timeline_transition']`）原子消费全部 6 域封闭演化 Patch（`relocation` / `career_change` / `durable_rhythm_change` / `appearance_style_shift` / `living_environment_change` / `durable_habit_change`）。

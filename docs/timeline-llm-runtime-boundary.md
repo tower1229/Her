@@ -1,183 +1,31 @@
-# Timeline 中 LLM 与脚本的职责边界
+# LLM 与脚本职责边界（v3.0）
 
-> 状态：当前有效
-> 目的：明确 persona contract 架构下，哪些工作必须由 LLM 完成，哪些工作必须由脚本完成
-> 关联：`docs/architecture.md`、`docs/PERSONA_PROFILE.md`
+> 一句话原则：**LLM 负责理解、表达与语义提取；脚本负责约束、验证、持久化与状态机。**
 
-## 1. 总原则
+---
 
-Timeline 的边界遵守一句话：
+## 1. OpenClaw `>=2026.12.21` 推理合约（`api.runtime.llm.complete`）
 
-> LLM 负责理解、判断与组织；脚本负责约束、验证与执行。
+v3.0 全面淘汰 `subagent.run` / `waitForRun` / `getSessionMessages` / `deleteSession` 手动会话状态机，所有内部结构化推理统一通过 [llm_json_client.ts](../src/runtime/llm_json_client.ts) 调用宿主 `api.runtime.llm.complete`：
 
-如果一段逻辑的正确性依赖自然语言理解、常识推理、persona 语义理解或多事实之间的语义判断，就不应该由脚本主导。
+1. **禁止覆盖目标模型**：OpenClaw `2026.12.21+` 对第三方插件强制禁止传 `model` 参数（会报 `Plugin LLM completion cannot override the target model.`），因此始终复用当前 agent 默认模型。
+2. **双模式自动回退**：
+   - 优先 `direct` 模式：`responseFormat: { type: 'json_object' }`、`temperature: 0`、`AbortSignal.timeout(timeoutMs)`；
+   - 当宿主运行在 CLI/harness 后端不支持 direct 时，自动回退 `execution: { mode: 'isolated-agent-runtime', timeoutMs }` + `outputSchema`；
+   - `agent_end` 后台抽取进一步采用轻量配置：`useUtilityModel: true`、`reasoning: 'off'`、`maxTokens: 600`、`allowIsolatedFallback: false`、超时上限 `22s`。
+3. **Hook 生命周期约束**：
+   - `before_prompt_build` 与 `heartbeat_prompt_contribution` **严格零 LLM**（绝不触发 legacy persona LLM 抽取或推理）。
+   - `agent_end` 内必须 `await` 后台队列任务（由 OpenClaw 宿主 `runAgentEndSideEffectsAsync` 异步承载），避免 hook 提前返回触发 `asyncWorkScope` abort 导致 `openKeyedStoreV2` 写入中止。
 
-## 2. 必须由 LLM 实现的职责
+---
 
-### 2.1 时间意图理解
+## 2. 职责边界矩阵
 
-LLM 必须判断用户是在问：
-
-- 当前状态
-- 明确过去时间点
-- 一段过去时间
-- 连续性追问
-
-### 2.2 查询语义到事实选择
-
-当已有多个 canon facts 时，LLM 必须判断：
-
-- 哪一条最相关
-- 是否应组合多条
-- 是否虽有历史事实，但对当前问题仍不构成命中
-
-### 2.3 连续性与状态转移推理
-
-LLM 必须判断：
-
-- 先前活动是否仍在持续
-- 当前时间是否已超过合理持续窗口
-- 是否应从一个场景自然过渡到另一个场景
-
-### 2.4 Legacy Persona 结构化提取
-
-当 `persona/PERSONA_PROFILE.md` 不存在，而 legacy `SOUL.md` / `MEMORY.md` / `IDENTITY.md` 存在时，LLM 可以承担一次独立的 persona 提取工作：
-
-- 输入仅限 legacy persona 文件
-- 输出必须是满足 `PersonaContractV1` 的结构化结果
-- 不得读取当前 query、候选 fact、时间窗口或 reasoner prompt
-
-这一步是独立的 persona ingestion 过程，不等同于时间推理。
-
-### 2.5 空白窗口的人格化生成
-
-LLM 必须基于：
-
-- `persona_context.contract`
-- 既有 timeline canon
-- 当前真实时间
-- 周末 / 节日 / 日内时段
-
-生成符合 persona 且符合现实的状态或回忆。
-
-### 2.6 近期回忆的组织与摘要
-
-像“最近有什么有趣的事吗”这类问题，LLM 必须负责：
-
-- 取舍重点
-- 组织叙事
-- 保持像回忆而不是日志枚举
-
-## 3. 必须由脚本实现的职责
-
-### 3.1 Persona Ingestion 与缓存
-
-脚本必须负责：
-
-- 发现 `PERSONA_PROFILE.md` 或 legacy persona 文件
-- 调用 parser 或 legacy extraction LLM
-- 校验 `PersonaContractV1`
-- 管理 persona cache 命中 / 失效
-
-### 3.2 数据收集
-
-脚本必须负责：
-
-- 读取 `sessions_history`
-- 读取 `memory_get`
-- 读取 `memory_search`
-- 读取 canonical persona contract
-- 整理候选 facts 与时间锚点
-
-### 3.3 硬边界与基础归一化
-
-脚本必须负责：
-
-- `explicit` 输入是否合法
-- 时区与时间格式归一化
-- 当前 anchor 时间注入
-- canonical 路径校验
-
-### 3.4 硬事实优先级约束
-
-脚本必须强制：
-
-- 会话硬事实优先
-- 已落盘 canon 不可被随意改写
-- memory_search 不能否定硬事实
-- persona contract 不能覆盖已成立的时间事实
-
-### 3.5 输出结构校验
-
-脚本必须验证 LLM 输出是否满足 Timeline 结构要求，以及这些字段是否可安全写盘。
-
-### 3.6 写盘与幂等
-
-脚本必须负责：
-
-- append-only 写盘
-- 锁
-- 并发冲突
-- 指纹 / 幂等
-- trace
-
-## 4. 不允许脚本主导的职责
-
-以下做法应视为错误方向：
-
-- 用关键词表判断用户问题属于哪种时间问题
-- 用脚本 token 匹配在多个 episode 中选最相关事实
-- 用活动时长表推理状态还能持续多久
-- 用 heuristics 直接生成 persona 状态
-- 让下游重新从 persona 文本里提 `home_city` 等字段
-- 继续让 reasoner 消费旧式三段 persona 文本接口
-
-## 5. 推荐分层
-
-### Layer 1：Persona Ingestion
-
-脚本 + 可选 extraction LLM，负责：
-
-- 选择 persona 来源
-- 生成 `PersonaContractV1`
-- 校验 contract
-- 管理 persona cache
-
-### Layer 2：Collector
-
-脚本层，负责：
-
-- 收集事实源
-- 读取 canonical persona contract
-- 生成候选 episode 集
-- 构建时间锚点
-
-### Layer 3：Temporal Reasoner
-
-LLM 层，负责：
-
-- 识别请求类型
-- 判断是否命中既有事实
-- 决定是否生成
-- 给出结构化决策
-
-### Layer 4：Runtime Guard
-
-脚本层，负责：
-
-- 验证 LLM 决策是否违反硬事实
-- 验证结构是否完整
-- 判断是否允许写盘
-
-### Layer 5：Canon Writer
-
-脚本层，负责：
-
-- append-only 写盘
-- 冲突处理
-- 运行状态持久化
-- trace 与 repair
-
-## 6. 一句话总纲
-
-> Timeline 不是“脚本替 LLM 做语义推理，再让 LLM 润色”的系统，而是“LLM 做语义推理，脚本做约束与执行”的系统；在 persona 升级后，这个原则同样适用于 legacy persona 提取与 canonical contract 消费。
+| 环节 | LLM 职责 | 脚本职责 |
+|---|---|---|
+| **热路径读 (`before_prompt_build`)** | 主模型基于注入上下文直接自然回答 | 毫秒级读取 `openKeyedStoreV2` 活跃态 + 近 72h 摘要 + 世界节律/节假日/季节 + `PERSONA_PROFILE.md` + 对话粘性，零 LLM |
+| **后台沉淀 (`agent_end`)** | 单次 `llm.complete` 判断是否陈述新生活事实并提取结构化事件与视觉细节 | `KeyedAsyncQueue` 同会话串行化；`event_guard` 校验未来时间/世界节律/同日外观继承；指纹与近期重复幂等去重；写入 `openKeyedStoreV2` |
+| **显式状态迁移 (`timeline_transition`)** | 结构化入参时 **0 次 LLM**；仅自然语言 `directive` 时单次 `llm.complete` 规划 | 秒级截断旧活跃事件、宏观微任务挂载、物理冲突拦截、发射 `after_tool_call_v2` 标准化 `persona_effect`（6 域封闭 Patch + `sha256` digest）供 `Zhuang-Yan` 原子消费 |
+| **建档冷启动 (`after_tool_call` / `persona_lifecycle_v2`)** | **0 次 LLM** | 监听 `persona_commit_initialization` / `persona_rebuild_managed_profile`，清缓存、重建时截断旧活跃态，并按角色时区/默认环境/家居穿搭写入首条活跃场景 |
+| **历史查询与自拍锚点 (`timeline_resolve`)** | 当前态 / `read_only_fast` **0 次 LLM**；历史/补全/宏观细化单次 `llm.complete` | 中英文 token 评分历史召回、`event_guard` 防递归与节律守卫、构建 `result.consumption.{query, fact, scene, selfie_ready}`、异常遗忘降级 |
+| **主动问候 (`engagement`)** | 仅在预检放行时生成 1 条低压力问候 | `openKeyedStoreV2` CAS 状态更新、静默/24h/72h/白天窗口/睡眠洗澡避让/opt-out/单用户守卫全部由纯脚本硬判定 |

@@ -1,73 +1,20 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
-import { appendTraceLog, readRecentTraceLogs } from './trace_log';
+import { appendTraceLog } from './trace_log';
 
-describe('trace_log', () => {
-  const logPath = path.join(process.cwd(), '.timeline-cache', 'trace-log-unit-test.log');
-
-  beforeEach(() => {
-    fs.rmSync(logPath, { force: true });
-  });
-
-  afterAll(() => {
-    fs.rmSync(logPath, { force: true });
-  });
-
-  it('appends records and reads them back in order', () => {
-    appendTraceLog(
-      {
-        trace_id: 'trace-1',
-        event: 'timeline_resolve',
-        ts: '2026-03-29T10:00:00.000Z',
-        payload: { ok: true },
-      },
-      logPath,
-    );
-    appendTraceLog(
-      {
-        trace_id: 'trace-2',
-        event: 'timeline_resolve',
-        ts: '2026-03-29T10:01:00.000Z',
-        payload: { ok: false },
-      },
-      logPath,
-    );
-
-    expect(readRecentTraceLogs(logPath)).toEqual([
-      {
-        trace_id: 'trace-1',
-        event: 'timeline_resolve',
-        ts: '2026-03-29T10:00:00.000Z',
-        payload: { ok: true },
-      },
-      {
-        trace_id: 'trace-2',
-        event: 'timeline_resolve',
-        ts: '2026-03-29T10:01:00.000Z',
-        payload: { ok: false },
-      },
-    ]);
-  });
-
-  it('ignores malformed trailing lines while reading recent records', () => {
-    appendTraceLog(
-      {
-        trace_id: 'trace-1',
-        event: 'timeline_resolve',
-        ts: '2026-03-29T10:00:00.000Z',
-        payload: { ok: true },
-      },
-      logPath,
-    );
-    fs.appendFileSync(logPath, '{not-json}\n', 'utf8');
-
-    expect(readRecentTraceLogs(logPath)).toEqual([
-      {
-        trace_id: 'trace-1',
-        event: 'timeline_resolve',
-        ts: '2026-03-29T10:00:00.000Z',
-        payload: { ok: true },
-      },
-    ]);
+describe('trace_log v3', () => {
+  it('appends JSONL records when path is configured and no-ops when omitted', () => {
+    expect(appendTraceLog({ event: 'noop' }, undefined)).toBe(false);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'her-trace-'));
+    try {
+      const logPath = path.join(dir, 'trace.jsonl');
+      expect(appendTraceLog({ trace_id: 't1', outcome: 'ok' }, logPath)).toBe(true);
+      const lines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0]).trace_id).toBe('t1');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

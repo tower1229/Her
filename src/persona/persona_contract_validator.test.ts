@@ -1,4 +1,4 @@
-import { emptyPersonaContract } from './persona_contract';
+import { emptyPersonaContract, hasPersonaConstraints } from './persona_contract';
 import {
   normalizeCandidatePersonaContract,
   validateCandidatePersonaContractPayload,
@@ -74,5 +74,33 @@ describe('persona_contract_validator', () => {
     });
     expect(numeric.ok).toBe(false);
     expect(numeric.issues.join(' ')).toContain('request_id');
+  });
+
+  it('preserves and validates v2.0 persona fields and recognizes them in hasPersonaConstraints', () => {
+    const payload = {
+      schema_version: '1.0',
+      identity: { occupation_style: 'Independent editor' },
+      soul: { aesthetic_bias: 'warm film photography', closeness_preference: 'proactive' },
+      appearance: { appearance_priority: 'comfort-first minimal layers' },
+    };
+    expect(validateCandidatePersonaContractPayload(payload).ok).toBe(true);
+
+    const normalized = normalizeCandidatePersonaContract(payload);
+    expect(normalized.identity.occupation_style).toBe('Independent editor');
+    expect(normalized.soul.aesthetic_bias).toBe('warm film photography');
+    expect(normalized.soul.closeness_preference).toBe('proactive');
+    expect(normalized.appearance.appearance_priority).toBe('comfort-first minimal layers');
+    expect(validatePersonaContract(normalized).ok).toBe(true);
+    expect(hasPersonaConstraints(normalized)).toBe(true);
+
+    const rhythmOnly = emptyPersonaContract();
+    rhythmOnly.world_rhythm_constraints = { sleep: { start: '01:00', end: '09:00' } };
+    expect(hasPersonaConstraints(rhythmOnly)).toBe(true);
+
+    const invalidCloseness = {
+      ...emptyPersonaContract(),
+      soul: { ...emptyPersonaContract().soul, closeness_preference: 'invalid' as unknown as 'proactive' },
+    };
+    expect(validatePersonaContract(invalidCloseness).ok).toBe(false);
   });
 });

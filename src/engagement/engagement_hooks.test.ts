@@ -1,387 +1,165 @@
-import * as fs from 'fs';
-import * as path from 'path';
+import { createInMemoryKeyedStoreV2 } from '../storage/keyed_store_adapter';
+import { EngagementStateStore, EngagementStateV3 } from './engagement_state';
 import {
-  buildContactFingerprint,
-  handlePreprocessedInbound,
-  handleSentOutbound,
-  prepareProactiveGreetingHeartbeatContext,
+  handleTypedMessageReceived,
+  handleTypedMessageSent,
+  prepareProactiveHeartbeatContribution,
 } from './engagement_hooks';
-import {
-  loadEngagementState,
-  resolveEngagementStatePath,
-} from './engagement_state';
 
-describe('engagement hooks', () => {
-  const tmpDir = path.join(__dirname, '__engagement_hooks_tmp__');
-  const params = {
-    workspaceDir: tmpDir,
-    pluginConfig: {
-      proactiveGreeting: {
-        enabled: true,
-        sessionKey: 'proactive-greeting',
-      },
-    },
-    config: {
-      agents: {
-        defaults: {
-          userTimezone: 'UTC',
-          heartbeat: {
-            activeHours: {
-              start: '00:00',
-              end: '24:00',
-              timezone: 'UTC',
-            },
-          },
-        },
-      },
-    },
-  };
+describe('engagement_hooks v3 — typed hooks & no HEARTBEAT.md (TC-11.3 ~ TC-11.6)', () => {
+  it('handles opt-out, opt-in, single-user guard, pending correlation, and scene-enriched greeting', async () => {
+    const store = new EngagementStateStore(createInMemoryKeyedStoreV2<EngagementStateV3>());
+    const pluginConfig = { proactiveGreeting: { enabled: true, userTimezone: 'Asia/Shanghai' } };
+    const ws = '/ws/proactive-v3';
 
-  beforeEach(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    fs.mkdirSync(path.join(tmpDir, 'memory'), { recursive: true });
+    // 1. User inbound message + opt-out + opt-in
+    await handleTypedMessageReceived(
+      { from: 'user-a', content: '暂时别主动联系我', messageId: 'm1' },
+      { channelId: 'telegram' },
+      { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T01:00:00Z') },
+    );
+    expect((await store.load(ws)).proactive_opt_out).toBe(true);
+
+    await handleTypedMessageReceived(
+      { from: 'user-a', content: '现在可以主动联系我了', messageId: 'm2' },
+      { channelId: 'telegram' },
+      { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T01:05:00Z') },
+    );
+    expect((await store.load(ws)).proactive_opt_out).toBe(false);
+
+    // 2. Heartbeat preflight 8 hours later -> allowed, injects active timeline scene cue
+    const hb = await prepareProactiveHeartbeatContribution(
+      { workspaceDir: ws, sessionKey: 'agent:main:hb-1', runId: 'run-1', channelId: 'telegram', chatId: 'user-a' },
+      {
+        workspaceDir: ws,
+        store,
+        pluginConfig,
+        now: () => new Date('2026-12-25T09:30:00Z'), // 17:30 Asia/Shanghai
+        activeTimelineEvent: async () => ({
+          schema_version: '3.0',
+          event_id: 'evt-tea',
+          timestamp: '2026-12-25T17:10:00+08:00',
+          local_date: '2026-12-25',
+          timezone: 'Asia/Shanghai',
+          location: '家中阳台',
+          action: '泡乌龙茶',
+          activity_mode: 'leisure',
+          appearance: '家居服',
+          emotion_primary: '惬意',
+          estimated_duration_minutes: 45,
+          status: 'active',
+          source: 'async_agent_end',
+          confidence: 0.9,
+          fingerprint: 'fp-tea',
+        }),
+      },
+    );
+    expect(hb?.prependContext).toContain('send is ALLOWED');
+    expect(hb?.prependContext).toContain('家中阳台');
+
+    // 3. Correlated message_sent clears pending and increments unanswered_proactive_count
+    await handleTypedMessageSent(
+      { to: 'user-a', content: '傍晚在阳台泡茶，突然想起你了', success: true, messageId: 'out-1', sessionKey: 'agent:main:hb-1', runId: 'run-1' },
+      { channelId: 'telegram', sessionKey: 'agent:main:hb-1' },
+      { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T09:31:00Z') },
+    );
+    const afterSent = await store.load(ws);
+    expect(afterSent.pending_proactive_send).toBe(false);
+    expect(afterSent.unanswered_proactive_count).toBe(1);
+
+    // 4. Multi-contact workspace triggers singleUserGuard conflict
+    await handleTypedMessageReceived(
+      { from: 'user-b', content: '你好', messageId: 'm3' },
+      { channelId: 'telegram' },
+      { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T10:00:00Z') },
+    );
+    expect((await store.load(ws)).contact_scope_status).toBe('conflict');
   });
 
-  afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+  it('deduplicates repeated inbound messageId and auto-expires stale pending sends (TC-11.5)', async () => {
+    const store = new EngagementStateStore(createInMemoryKeyedStoreV2<EngagementStateV3>());
+    const pluginConfig = { proactiveGreeting: { enabled: true, pendingSendTimeoutMinutes: 20, userTimezone: 'Asia/Shanghai' } };
+    const ws = '/ws/proactive-timeout';
+
+    await handleTypedMessageReceived(
+      { from: 'user-a', content: '嗨', messageId: 'dup-1' },
+      { channelId: 'telegram' },
+      { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T00:00:00Z') },
+    );
+    const rev1 = (await store.load(ws)).state_revision;
+    await handleTypedMessageReceived(
+      { from: 'user-a', content: '嗨', messageId: 'dup-1' },
+      { channelId: 'telegram' },
+      { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T00:01:00Z') },
+    );
+    expect((await store.load(ws)).last_user_message_at).toBe('2026-12-25T00:00:00.000Z');
+    expect(rev1).toBeGreaterThan(0);
+
+    // Trigger pending send at 08:00 UTC (16:00 Shanghai)
+    await prepareProactiveHeartbeatContribution(
+      { workspaceDir: ws, sessionKey: 'hb-stale', runId: 'run-stale', channelId: 'telegram', chatId: 'user-a' },
+      { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T08:00:00Z') },
+    );
+    expect((await store.load(ws)).pending_proactive_send).toBe(true);
+
+    // 25 minutes later without message_sent -> pending expires automatically on next heartbeat
+    const nextHb = await prepareProactiveHeartbeatContribution(
+      { workspaceDir: ws, sessionKey: 'hb-recover', runId: 'run-recover', channelId: 'telegram', chatId: 'user-a' },
+      { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T08:25:00Z') },
+    );
+    expect(nextHb?.prependContext).toContain('send is ALLOWED');
+    expect((await store.load(ws)).last_error?.code).toBe('pending_send_timeout');
   });
 
-  it('does not infer heartbeat from ordinary message text', async () => {
-    const result = await prepareProactiveGreetingHeartbeatContext({ prompt: 'HEARTBEAT.md HEARTBEAT_OK', messages: [] }, { workspaceDir: tmpDir }, params);
-    expect(result).toBeUndefined();
-    expect(fs.existsSync(resolveEngagementStatePath(tmpDir))).toBe(false);
-  });
+  it('handles denied heartbeat, mismatched message_sent correlation, and failed outbound delivery', async () => {
+    const store = new EngagementStateStore(createInMemoryKeyedStoreV2<EngagementStateV3>());
+    const pluginConfig = { proactiveGreeting: { enabled: true, userTimezone: 'Asia/Shanghai' } };
+    const ws = '/ws/proactive-fail-paths';
 
-  it('admits at most one concurrent greeting and ignores uncorrelated delivery', async () => {
-    await handlePreprocessedInbound({ timestamp: new Date(Date.now() - 8 * 3600000), context: { from: 'user-1', body: 'hi' } }, params);
-    const ctx = { workspaceDir: tmpDir, sessionKey: 'agent:main:heartbeat', trigger: 'heartbeat', runId: 'run-1', channel: 'telegram', channelId: 'chat-1', accountId: 'account-1' };
-    const outcomes = await Promise.allSettled([1, 2].map(() => prepareProactiveGreetingHeartbeatContext({ prompt: '', messages: [] }, ctx, params)));
-    const allowed = outcomes.filter(r => r.status === 'fulfilled' && r.value?.prependContext?.includes('send is allowed'));
-    expect(allowed).toHaveLength(1);
-    await handleSentOutbound({ sessionKey: ctx.sessionKey, context: { to: 'chat-1', success: true, runId: 'wrong-run', channelId: 'telegram', accountId: 'account-1' } }, params);
-    const pending = loadEngagementState(resolveEngagementStatePath(tmpDir));
-    expect(pending.pending_proactive_send).toBe(true);
-    expect(pending.unanswered_proactive_count).toBe(0);
-    expect(pending.pending_proactive_channel_id).toBe('telegram');
-    expect(pending.pending_proactive_target).toBe('chat-1');
-    await handleSentOutbound({ sessionKey: ctx.sessionKey, context: { to: 'chat-1', success: true, runId: 'run-1', channelId: 'telegram', accountId: 'account-1' } }, params);
-    expect(loadEngagementState(resolveEngagementStatePath(tmpDir)).unanswered_proactive_count).toBe(1);
-  });
-
-  it('records enriched inbound messages and opt-out/opt-in markers', async () => {
-    await handlePreprocessedInbound(
-      {
-        sessionKey: 'telegram:main',
-        timestamp: new Date('2026-04-03T12:00:00.000Z'),
-        context: {
-          channelId: 'telegram',
-          conversationId: 'chat-1',
-          from: 'user-1',
-          messageId: 'msg-1',
-          bodyForAgent: '别太频繁联系我',
-        },
-      },
-      params,
+    // Denied heartbeat (no prior user message) returns HEARTBEAT_OK and leaves pending false
+    const denied = await prepareProactiveHeartbeatContribution(
+      { workspaceDir: ws, sessionKey: 'hb-0', runId: 'run-0', channelId: 'telegram', chatId: 'user-a' },
+      { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T07:00:00Z') },
     );
+    expect(denied?.prependContext).toContain('HEARTBEAT_OK');
+    expect((await store.load(ws)).pending_proactive_send).toBe(false);
 
-    let state = loadEngagementState(resolveEngagementStatePath(tmpDir));
-    expect(state.last_user_message_at).toBe('2026-04-03T12:00:00.000Z');
-    expect(state.proactive_opt_out).toBe(true);
-    expect(state.primary_contact_fingerprint).toBeTruthy();
-    expect(state.contact_scope_status).toBe('single');
-
-    await handlePreprocessedInbound(
-      {
-        sessionKey: 'telegram:main',
-        timestamp: new Date('2026-04-03T12:05:00.000Z'),
-        context: {
-          channelId: 'telegram',
-          conversationId: 'chat-1',
-          from: 'user-1',
-          messageId: 'msg-2',
-          transcript: '你可以主动联系我了',
-        },
-      },
-      params,
+    // Seed inbound user message and trigger allowed heartbeat
+    await handleTypedMessageReceived(
+      { from: 'user-a', content: 'hi', messageId: 'in-1' },
+      { channelId: 'telegram' },
+      { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T00:00:00Z') },
     );
-
-    state = loadEngagementState(resolveEngagementStatePath(tmpDir));
-    expect(state.proactive_opt_out).toBe(false);
-    expect(state.last_inbound_dedupe_key).toBe('msg:msg-2');
-  });
-
-  it('marks multi-contact conflicts when the fingerprint changes', async () => {
-    await handlePreprocessedInbound(
-      {
-        sessionKey: 'telegram:main',
-        timestamp: new Date('2026-04-03T12:00:00.000Z'),
-        context: {
-          channelId: 'telegram',
-          conversationId: 'chat-1',
-          from: 'user-1',
-          bodyForAgent: '你好',
-        },
-      },
-      params,
+    const allowed = await prepareProactiveHeartbeatContribution(
+      { workspaceDir: ws, sessionKey: 'hb-1', runId: 'run-1', channelId: 'telegram', chatId: 'user-a' },
+      { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T08:00:00Z') },
     );
+    expect(allowed?.prependContext).toContain('send is ALLOWED');
 
-    await handlePreprocessedInbound(
-      {
-        sessionKey: 'telegram:main',
-        timestamp: new Date('2026-04-03T12:10:00.000Z'),
-        context: {
-          channelId: 'telegram',
-          conversationId: 'chat-2',
-          from: 'user-2',
-          bodyForAgent: '你好',
-        },
-      },
-      params,
+    // Mismatched sessionKey / runId / channelId MUST NOT clear pending
+    expect(
+      await handleTypedMessageSent(
+        { to: 'user-a', success: true, sessionKey: 'other-session', runId: 'run-1' },
+        { channelId: 'telegram', sessionKey: 'other-session' },
+        { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T08:01:00Z') },
+      ),
+    ).toBeNull();
+    await handleTypedMessageSent(
+      { to: 'user-a', success: true, sessionKey: 'hb-1', runId: 'wrong-run' },
+      { channelId: 'telegram', sessionKey: 'hb-1' },
+      { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T08:01:00Z') },
     );
+    expect((await store.load(ws)).pending_proactive_send).toBe(true);
 
-    const state = loadEngagementState(resolveEngagementStatePath(tmpDir));
-    expect(state.contact_scope_status).toBe('conflict');
-  });
-
-  it('keeps contact conflict after the original contact returns', async () => {
-    await handlePreprocessedInbound(
-      {
-        sessionKey: 'telegram:main',
-        timestamp: new Date('2026-04-03T12:00:00.000Z'),
-        context: {
-          channelId: 'telegram',
-          conversationId: 'chat-1',
-          from: 'user-1',
-          bodyForAgent: '你好',
-        },
-      },
-      params,
+    // Correlated failure clears pending, records proactive_send_failed, and does NOT increment unanswered count
+    await handleTypedMessageSent(
+      { to: 'user-a', success: false, error: 'network timeout', sessionKey: 'hb-1', runId: 'run-1' },
+      { channelId: 'telegram', sessionKey: 'hb-1' },
+      { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T08:02:00Z') },
     );
-    await handlePreprocessedInbound(
-      {
-        sessionKey: 'telegram:main',
-        timestamp: new Date('2026-04-03T12:10:00.000Z'),
-        context: {
-          channelId: 'telegram',
-          conversationId: 'chat-2',
-          from: 'user-2',
-          bodyForAgent: '你好',
-        },
-      },
-      params,
-    );
-    await handlePreprocessedInbound(
-      {
-        sessionKey: 'telegram:main',
-        timestamp: new Date('2026-04-03T12:20:00.000Z'),
-        context: {
-          channelId: 'telegram',
-          conversationId: 'chat-1',
-          from: 'user-1',
-          bodyForAgent: '我回来了',
-        },
-      },
-      params,
-    );
-
-    const state = loadEngagementState(resolveEngagementStatePath(tmpDir));
-    expect(state.contact_scope_status).toBe('conflict');
-    expect(state.primary_contact_fingerprint).toBe(buildContactFingerprint({ from: 'user-1' }));
-  });
-
-  it('dedupes inbound events by fallback hash when messageId is missing', async () => {
-    const event = {
-      sessionKey: 'telegram:main',
-      timestamp: new Date('2026-04-03T12:00:00.000Z'),
-      context: {
-        channelId: 'telegram',
-        conversationId: 'chat-1',
-        from: 'user-1',
-        bodyForAgent: '你好',
-      },
-    };
-
-    await handlePreprocessedInbound(event, params);
-    await handlePreprocessedInbound(event, params);
-
-    const state = loadEngagementState(resolveEngagementStatePath(tmpDir));
-    expect(state.recent_inbound_dedupe_keys).toHaveLength(1);
-    expect(state.last_inbound_dedupe_key).toBe(state.recent_inbound_dedupe_keys[0]);
-  });
-
-  it('prepares pending state for proactive heartbeat runs and closes it on successful send', async () => {
-    const eightHoursAgo = new Date(Date.now() - 8 * 60 * 60_000);
-    await handlePreprocessedInbound(
-      {
-        sessionKey: 'telegram:main',
-        timestamp: eightHoursAgo,
-        context: {
-          channelId: 'telegram',
-          conversationId: 'chat-1',
-          from: 'user-1',
-          bodyForAgent: '早',
-        },
-      },
-      params,
-    );
-
-    const heartbeatContext = await prepareProactiveGreetingHeartbeatContext(
-      {
-        prompt: 'Read HEARTBEAT.md if it exists (workspace context). Follow it strictly. If nothing needs attention, reply HEARTBEAT_OK.',
-        messages: [],
-      },
-      {
-        workspaceDir: tmpDir,
-        sessionKey: 'agent:main:heartbeat:isolated-1',
-        trigger: 'heartbeat',
-        runId: 'greeting-run',
-        chatId: 'chat-1',
-      },
-      params,
-    );
-
-    expect(heartbeatContext?.prependContext).toContain('send is allowed');
-
-    let state = loadEngagementState(resolveEngagementStatePath(tmpDir));
-    expect(state.pending_proactive_send).toBe(true);
-    expect(state.pending_proactive_session_key).toBe('agent:main:heartbeat:isolated-1');
-    expect(state.last_proactive_decision_token).toBeTruthy();
-    const pendingStartedAt = new Date(state.pending_proactive_send_started_at || Date.now());
-
-    await handleSentOutbound(
-      {
-        sessionKey: 'agent:main:heartbeat:isolated-1',
-        timestamp: new Date(pendingStartedAt.getTime() + 10_000),
-        context: {
-          channelId: 'telegram',
-          conversationId: 'chat-1',
-          to: 'chat-1',
-          runId: 'greeting-run',
-          content: '轻轻来问候你一下，今天还顺利吗？',
-          success: true,
-          messageId: 'out-1',
-        },
-      },
-      params,
-    );
-
-    state = loadEngagementState(resolveEngagementStatePath(tmpDir));
-    expect(state.pending_proactive_send).toBe(false);
-    expect(state.last_outbound_reason).toBe('proactive_greeting');
-    expect(state.last_successful_proactive_message_id).toBe('out-1');
-    expect(state.unanswered_proactive_count).toBe(1);
-  });
-
-  it('clears stale pending sends on failed outbound delivery', async () => {
-    const statePath = resolveEngagementStatePath(tmpDir);
-    fs.writeFileSync(
-      statePath,
-      JSON.stringify({
-        schema_version: '1.0',
-        state_revision: 1,
-        user_timezone: 'UTC',
-        last_user_message_at: '2026-04-03T03:00:00.000Z',
-        last_proactive_checkin_at: null,
-        last_non_social_outbound_at: null,
-        last_outbound_reason: null,
-        last_successful_proactive_message_id: null,
-        last_inbound_dedupe_key: null,
-        last_outbound_dedupe_key: null,
-        recent_inbound_dedupe_keys: [],
-        recent_outbound_dedupe_keys: [],
-        last_proactive_decision_token: 'decision-1',
-        pending_proactive_send: true,
-        pending_proactive_run_id: 'greeting-run',
-        pending_proactive_target: 'chat-1',
-        pending_proactive_send_started_at: '2026-04-03T11:50:00.000Z',
-        proactive_greeting_enabled: true,
-        idle_threshold_hours: 7,
-        proactive_opt_out: false,
-        unanswered_proactive_count: 0,
-        last_heartbeat_checked_at: '2026-04-03T11:50:00.000Z',
-        last_decision: null,
-        last_error: null,
-        primary_contact_fingerprint: 'fp-1',
-        contact_scope_status: 'single',
-      }, null, 2),
-      'utf8',
-    );
-
-    await handleSentOutbound(
-      {
-        sessionKey: 'proactive-greeting',
-        timestamp: new Date('2026-04-03T12:00:10.000Z'),
-        context: {
-          channelId: 'telegram',
-          conversationId: 'chat-1',
-          to: 'chat-1',
-          runId: 'greeting-run',
-          content: 'hi',
-          success: false,
-          error: 'delivery failed',
-        },
-      },
-      params,
-    );
-
-    const state = loadEngagementState(statePath);
-    expect(state.pending_proactive_send).toBe(false);
-    expect(state.last_error?.code).toBe('proactive_send_failed');
-  });
-
-  it('dedupes outbound events by fallback hash when messageId is missing', async () => {
-    const statePath = resolveEngagementStatePath(tmpDir);
-    fs.writeFileSync(
-      statePath,
-      JSON.stringify({
-        schema_version: '1.0',
-        state_revision: 1,
-        user_timezone: 'UTC',
-        last_user_message_at: '2026-04-03T03:00:00.000Z',
-        last_proactive_checkin_at: null,
-        last_non_social_outbound_at: null,
-        last_outbound_reason: null,
-        last_successful_proactive_message_id: null,
-        last_inbound_dedupe_key: null,
-        last_outbound_dedupe_key: null,
-        recent_inbound_dedupe_keys: [],
-        recent_outbound_dedupe_keys: [],
-        last_proactive_decision_token: 'decision-1',
-        pending_proactive_send: true,
-        pending_proactive_run_id: 'greeting-run',
-        pending_proactive_target: 'chat-1',
-        pending_proactive_send_started_at: '2026-04-03T11:50:00.000Z',
-        proactive_greeting_enabled: true,
-        idle_threshold_hours: 7,
-        proactive_opt_out: false,
-        unanswered_proactive_count: 0,
-        last_heartbeat_checked_at: '2026-04-03T11:50:00.000Z',
-        last_decision: null,
-        last_error: null,
-        primary_contact_fingerprint: 'fp-1',
-        contact_scope_status: 'single',
-      }, null, 2),
-      'utf8',
-    );
-
-    const event = {
-      sessionKey: 'proactive-greeting',
-      timestamp: new Date('2026-04-03T12:00:10.000Z'),
-      context: {
-        channelId: 'telegram',
-        conversationId: 'chat-1',
-        to: 'chat-1',
-          runId: 'greeting-run',
-        content: 'hi',
-        success: true,
-      },
-    };
-
-    await handleSentOutbound(event, params);
-    await handleSentOutbound(event, params);
-
-    const state = loadEngagementState(statePath);
-    expect(state.unanswered_proactive_count).toBe(1);
-    expect(state.recent_outbound_dedupe_keys).toHaveLength(1);
+    const afterFail = await store.load(ws);
+    expect(afterFail.pending_proactive_send).toBe(false);
+    expect(afterFail.unanswered_proactive_count).toBe(0);
+    expect(afterFail.last_error?.code).toBe('proactive_send_failed');
   });
 });

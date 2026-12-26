@@ -1,6 +1,21 @@
 export type PersonaSourceKind = 'persona_profile' | 'legacy_core_files' | 'defaults_only';
 export type PersonaAvailableSource = 'persona_profile' | 'legacy_soul' | 'legacy_memory' | 'legacy_identity';
 
+export type PersonaClosenessPreference = 'reserved' | 'respectful' | 'proactive';
+
+export interface PersonaRichMetadata {
+  persona_id?: string;
+  primary_language?: string;
+  display_name?: string;
+  age?: string;
+  gender?: string;
+  mbti?: string;
+  life_stage?: string;
+  mobility_radius?: string;
+  aesthetic_bias?: string;
+  appearance_priority?: string;
+}
+
 export interface PersonaContractV1 {
   schema_version: '1.0';
   identity: {
@@ -8,6 +23,7 @@ export interface PersonaContractV1 {
     home_country?: string;
     home_timezone?: string;
     living_style?: string;
+    occupation_style?: string;
     base_environment?: string;
     common_zones: string[];
     routine_context: string[];
@@ -17,6 +33,8 @@ export interface PersonaContractV1 {
     emotional_style?: string;
     social_style?: string;
     cognitive_style?: string;
+    aesthetic_bias?: string;
+    closeness_preference?: PersonaClosenessPreference;
     values: string[];
   };
   memory: {
@@ -38,6 +56,7 @@ export interface PersonaContractV1 {
     default_home_style?: string;
     default_outing_style?: string;
     default_exercise_style?: string;
+    appearance_priority?: string;
     change_triggers: string[];
     non_triggers: string[];
     style_constraints: string[];
@@ -56,12 +75,8 @@ export interface PersonaContractV1 {
   };
   /** Custom worldly rhythm constraints that override the system defaults for this persona. */
   world_rhythm_constraints?: Record<string, { start: string; end: string } | { ranges: { start: string; end: string }[] }>;
-}
-
-export interface TimelinePersonaContext {
-  contract: PersonaContractV1;
-  available_sources: PersonaAvailableSource[];
-  should_constrain_generation: boolean;
+  /** Optional rich persona metadata exported by Zhuang-Yan v2.0. */
+  rich?: PersonaRichMetadata;
 }
 
 export interface LoadedPersonaContract {
@@ -138,15 +153,20 @@ export function hasPersonaConstraints(contract: PersonaContractV1): boolean {
       contract.identity.home_country,
       contract.identity.home_timezone,
       contract.identity.living_style,
+      contract.identity.occupation_style,
       contract.identity.base_environment,
       contract.soul.temperament,
       contract.soul.emotional_style,
       contract.soul.social_style,
       contract.soul.cognitive_style,
+      contract.soul.aesthetic_bias,
+      contract.soul.closeness_preference,
       contract.appearance.default_home_style,
       contract.appearance.default_outing_style,
       contract.appearance.default_exercise_style,
+      contract.appearance.appearance_priority,
     ])
+    || Boolean(contract.world_rhythm_constraints && Object.keys(contract.world_rhythm_constraints).length > 0)
     || hasAnyLists([
       contract.identity.common_zones,
       contract.identity.routine_context,
