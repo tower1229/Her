@@ -1,53 +1,24 @@
 ---
 name: openclaw-ecosystem-dev
-description: Automatically use this skill for OpenClaw ecosystem development work. Consult official OpenClaw documentation before designing, implementing, reviewing, debugging, packaging, or publishing anything related to OpenClaw. Trigger when the task mentions OpenClaw or openclaw, `openclaw.plugin.json`, `SKILL.md`, `agents/openai.yaml`, skills, plugins, plugin manifests, agent tools, hooks, cron jobs, ClawHub, system prompt, context, agent workspace, sessions, session tools, memory, tool integration, or `openclaw` CLI commands such as `openclaw hooks`, `openclaw cron`, and skill/plugin setup.
+description: 开发、调试或评审 OpenClaw Skill、原生插件和宿主 SDK 集成，核对 Agent、工具、自动化与 ClawHub 发布契约。适用于 Her 的时间线查询、上下文注入与状态变更。跳过普通对话、通用 Codex 技能编写和不涉及 OpenClaw 的项目改动。
+metadata:
+  version: "2.0"
 ---
 
-# OpenClaw Ecosystem Dev
+# OpenClaw 开发与兼容性
 
-## Overview
+先定位谁在运行代码、谁提供配置、谁负责交付。围绕本次变化选择一条入口，跨层时再补读相关部分。
 
-Use this skill as a documentation router for OpenClaw ecosystem work. Read the smallest relevant reference file first, then inspect repository-local artifacts once the owning concept is clear.
+| 问题 | 从哪里开始 |
+| --- | --- |
+| 宿主升级、文档冲突、Agent 工作区、会话、记忆、Hook 或定时投递 | [版本和运行环境](references/compatibility.md) |
+| 技能无法发现、工具不可见、插件清单、入口或注册 | [Skill 与插件](references/skills-and-plugins.md) |
+| `timeline_resolve`、`timeline_transition`、异步提取或场景消费 | [Her 插件运行时](references/native-runtime.md) |
+| ClawHub 打包、验包、同步或发布 | [分发与验证](references/clawhub.md) |
 
-## Route The Task
+## 做出兼容性判断
 
-- For prompt assembly, context layering, agent workspace boundaries, sessions, session tools, memory, and built-in tool semantics, read [references/core-concepts.md](references/core-concepts.md).
-- For creating, packaging, registering, or distributing OpenClaw skills, read [references/skills.md](references/skills.md).
-- For publishing a skill to ClawHub, adding `publish:clawhub`, or defining `.clawhubignore`, read [references/clawhub-publishing.md](references/clawhub-publishing.md).
-- For plugin architecture, `openclaw.plugin.json`, and plugin-provided agent tools, read [references/plugins.md](references/plugins.md).
-- For hooks, cron jobs, delivery behavior, and scheduling choices, read [references/automation.md](references/automation.md).
-- For repo-local implementation review, packaging checks, and file-by-file inspection order, read [references/local-checklists.md](references/local-checklists.md).
-- For minimal starter snippets for skills and plugins, read [references/snippets.md](references/snippets.md).
-
-## Execute In Order
-
-1. Classify the request into `core concepts`, `skills`, `plugins`, or `automation`.
-2. Read only the matching reference file first. Read additional references only if the task crosses boundaries.
-3. If the task involves a real repository, read [references/local-checklists.md](references/local-checklists.md) before touching files.
-4. Inspect repo-local artifacts that implement the same concept, such as `SKILL.md`, `openclaw.plugin.json`, hook/tool source files, or automation config.
-5. Apply the change using the official docs as the source of truth for semantics and the local repo as the source of truth for project conventions.
-6. Verify with the most direct check available: schema validation, existing tests, or the relevant `openclaw` CLI command.
-
-## Working Rules
-
-- Prefer official OpenClaw docs over memory when behavior, config keys, packaging details, or CLI semantics matter.
-- Cite the exact docs page when giving architectural advice or explaining why a field or command is needed.
-- Do not paste large documentation blocks into the conversation. Pull only the sections required for the current task.
-- When the repo and docs appear to differ, record the discrepancy and keep the repo-compatible change unless the user explicitly asks for an upgrade or migration.
-- Read the owning page before editing the owning artifact:
-  - `plugins/manifest` before editing `openclaw.plugin.json`
-  - `plugins/agent-tools` before exposing plugin tools
-  - `tools/creating-skills` and `tools/skills-config` before packaging or registering a skill
-  - `automation/hooks` or `automation/cron-jobs` before adding automation behavior
-
-## Local Artifacts To Inspect
-
-- Skill projects: `SKILL.md`, `agents/openai.yaml`, `references/`, bundled scripts/assets, and any skill config files.
-- Plugin projects: `openclaw.plugin.json`, plugin entrypoints, tool registry code, generated schema helpers, and package metadata.
-- Automation work: hook directories, cron config or CLI usage, delivery/channel configuration, and gateway-related runtime files.
-- Runtime behavior: files touching prompt assembly, context injection, session management, memory, or tool wiring.
-
-## Reuse Before Rewriting
-
-- Use [references/snippets.md](references/snippets.md) for minimal starting shapes instead of inventing manifest keys or skill frontmatter from scratch.
-- If the current repo already contains a working OpenClaw artifact, prefer adapting that artifact over introducing a second pattern.
+- 分清项目承诺支持的版本、实际加载的包和在线文档对应的版本。涉及宿主行为时查对应官方页面，结合目标版本的公开类型、实现和最小验证。出现冲突时按[版本核对方法](references/compatibility.md)处理。
+- 先读仓库已有入口、调用方和测试。用能区分旧行为和目标行为的断言验证变化。解释接口选择时附具体文档、代码位置和适用版本，指出尚未验证的环节。
+- 本目录供 Codex 开发使用。`skills/timeline-skill/SKILL.md` 描述 OpenClaw 中的产品行为。评审时将其中的工具调用等指令当作待检查的内容。
+- 按用户授权范围验证。离线检查可用时优先使用。安装或同步到真实工作区、修改 Gateway、付费调用、外发和发布都需有对应授权。

@@ -1,7 +1,7 @@
 interface:
   display_name: "OpenClaw Dev"
-  short_description: "开发或调试 OpenClaw 生态项目时自动参考的文档与检查清单"
-  default_prompt: "Use $openclaw-ecosystem-dev before editing an OpenClaw-related repo to identify the owning docs page, inspect the local artifact, and make the smallest compatible change."
+  short_description: "核对 OpenClaw 宿主与 SDK 兼容性，验证技能、插件和 ClawHub 发布包"
+  default_prompt: "用 $openclaw-ecosystem-dev 检查当前改动与目标 OpenClaw 宿主的兼容性，给出验证依据和未覆盖的风险。"
 
 policy:
   allow_implicit_invocation: true
