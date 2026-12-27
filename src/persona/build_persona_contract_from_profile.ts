@@ -1,4 +1,5 @@
 import { isRhythmSchedule } from './rhythm_windows';
+import { resolveHome } from '../geography';
 import { emptyPersonaContract, normalizePersonaSections, type PersonaContractV1, type PersonaRichMetadata } from './persona_contract';
 import type { ParsedPersonaProfile } from './persona_source_types';
 
@@ -26,6 +27,8 @@ export function buildPersonaContractFromProfile(parsed: ParsedPersonaProfile, wa
     identity: {
       ...identity,
       home_city: meta?.home_city,
+      home_city_id: meta?.home_city_id,
+      home_area: meta?.home_area,
       home_country: meta?.home_country,
       home_timezone: meta?.home_timezone,
     },
@@ -36,6 +39,18 @@ export function buildPersonaContractFromProfile(parsed: ParsedPersonaProfile, wa
     scene: parsed.sections.scene_anchors,
     constraints: parsed.sections.constraint_rules,
   }, 'profile');
+
+  const home = resolveHome(contract.identity);
+  const environmentCity = asString(identity?.base_environment_city_id);
+  if ((contract.identity.home_city && !home) || (environmentCity && environmentCity !== home?.id)) {
+    delete contract.identity.base_environment;
+  }
+  if (contract.identity.home_city && !home) {
+    delete contract.identity.home_city;
+    delete contract.identity.home_city_id;
+    delete contract.identity.home_area;
+    warnings.push('Omitted unverified home city and environment.');
+  }
 
   const rawConstraints = asString(rhythm?.world_rhythm_constraints);
   if (rawConstraints) contract.world_rhythm_constraints = parseSchedule(rawConstraints, warnings);

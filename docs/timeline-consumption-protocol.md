@@ -52,16 +52,16 @@ function currentScene(payload) {
 
 ## 视觉消费者怎样取值
 
-先看 `selfie_ready`。需要更细的构图时再按需读取 `scene` 的可选字段。
+先检查 `ok === true` 且 `result.consumption.fact.status === "present"`。优先取 `scene.location` 的近景和 `scene` 的结构化地理字段。`selfie_ready.location` 为兼容旧消费者可能含城市前缀，不要把它整段转交给图像模型。拍摄当前画面用 `read_only_fast`，历史回忆用 `read_only` 和原始锚点。
 
 | 用途 | 可选字段 |
 | --- | --- |
-| 时间与地点 | `event_id`、`city`、`calendar_date`、`local_timestamp`、`timezone`、`estimated_duration_minutes` |
+| 时间与地点 | `event_id`、`city`、`city_id`、`city_selector`、`calendar_date`、`local_timestamp`、`timezone`、`estimated_duration_minutes` |
 | 连贯性 | `activity_mode`、`continuity_relation`、`appearance_change_expected`、`appearance_change_reason` |
 | 画面 | `emotion_secondary`、`environment_mood`、`social_context`、`location_props`、`lighting_hint`、`framing_hint` |
 | 长事件中的一段 | `parent_event_tag`、`parent_event_phase`、`parent_event_progress` |
 
-部分画面提示可以从场景推导。城市缺失时可参考档案所在城市。把这些值当成构图参考，不能用来确定用户位置。Her 不会在建档时自动生成或写入头像。
+城市由[离线表](../assets/cities.md)复核。已有记录缺少城市、重名或时区冲突时，省略城市和依赖它的地标，不从现在的档案倒推过去或旅行地点。只在同一长事件内且未指定新城市时沿用父事件已核实的地点。城市和时间不证明天气或用户位置。Her 不会在建档时自动生成或写入头像。
 
 ## 一场旅行为什么可以包含多段活动
 

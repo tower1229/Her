@@ -22,6 +22,8 @@ export interface PersonaContractV1 {
   schema_version: '1.0';
   identity: {
     home_city?: string;
+    home_city_id?: string;
+    home_area?: string;
     home_country?: string;
     home_timezone?: string;
     living_style?: string;
@@ -150,7 +152,7 @@ type SectionKinds = {
 
 export const PERSONA_FIELDS = {
   identity: {
-    home_city: 'text', home_country: 'text', home_timezone: 'text', living_style: 'text',
+    home_city: 'text', home_city_id: 'text', home_area: 'text', home_country: 'text', home_timezone: 'text', living_style: 'text',
     occupation_style: 'text', base_environment: 'text', common_zones: 'list', routine_context: 'list',
   },
   soul: {

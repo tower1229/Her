@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { resolveHome } from '../geography';
 import * as path from 'node:path';
 import { computeFingerprint } from '../lib/fingerprint';
 import { formatDate, formatTimestampInTimeZone, parseTimestampParts } from '../lib/time-utils';
@@ -20,6 +21,8 @@ export interface PersonaLifecycleEventPayload {
   workspace_dir?: string;
   agent_id?: string;
   home_city?: string;
+  home_city_id?: string;
+  home_area?: string;
   home_country?: string;
   home_timezone?: string;
   base_environment?: string;
@@ -66,6 +69,9 @@ export function extractPersonaLifecycleEvent(result: unknown): PersonaLifecycleE
   if (lifecycle.action !== 'initialized' && lifecycle.action !== 'rebuilt') return null;
   if (lifecycle.revision !== undefined && (typeof lifecycle.revision !== 'number' ||
       !Number.isSafeInteger(lifecycle.revision) || lifecycle.revision < 1)) return null;
+  for (const key of ['home_city', 'home_city_id', 'home_area', 'home_country', 'home_timezone']) {
+    if (lifecycle[key] !== undefined && !readStr(lifecycle[key])) return null;
+  }
 
   return {
     protocol: PERSONA_LIFECYCLE_PROTOCOL,
@@ -74,6 +80,8 @@ export function extractPersonaLifecycleEvent(result: unknown): PersonaLifecycleE
     workspace_dir: readStr(lifecycle.workspace_dir),
     agent_id: readStr(lifecycle.agent_id),
     home_city: readStr(lifecycle.home_city),
+    ...(lifecycle.home_city_id !== undefined ? { home_city_id: readStr(lifecycle.home_city_id) } : {}),
+    ...(lifecycle.home_area !== undefined ? { home_area: readStr(lifecycle.home_area) } : {}),
     home_country: readStr(lifecycle.home_country),
     home_timezone: readStr(lifecycle.home_timezone),
     base_environment: readStr(lifecycle.base_environment),
@@ -149,14 +157,23 @@ export async function handlePersonaLifecycleAfterToolCall(deps: {
   const loaded = await loadTimelinePersonaContractFromWorkspace(deps.workspaceDir);
   const contract = loaded.contract;
 
-  const tz = lifecycle.home_timezone || contract.identity.home_timezone;
+  const home = lifecycle.home_city ? lifecycle : {
+    ...contract.identity, home_city_id: lifecycle.home_city_id ?? contract.identity.home_city_id,
+    home_area: lifecycle.home_area ?? contract.identity.home_area,
+    home_country: lifecycle.home_country ?? contract.identity.home_country,
+    home_timezone: lifecycle.home_timezone ?? contract.identity.home_timezone,
+  };
+  const city = resolveHome(home);
+  const tz = city?.timezone ?? home.home_timezone;
   const { now, timezone } = formatTimestampInTimeZone(deps.now ? deps.now() : new Date(), tz);
   const parts = parseTimestampParts(now);
   const localDate = parts ? formatDate(parts) : now.slice(0, 10);
   const hour = parts ? parts.hour : 12;
 
-  const location = lifecycle.base_environment || contract.identity.base_environment || '家中';
-  const city = lifecycle.home_city || contract.identity.home_city;
+  const previousCity = resolveHome(contract.identity);
+  const compatible = !contract.identity.home_city || previousCity?.id === city?.id;
+  const environment = lifecycle.base_environment || (compatible && contract.identity.base_environment);
+  const location = home.home_city && !city ? '家中' : environment || '家中';
   const appearance = lifecycle.default_home_style || contract.appearance.default_home_style || '舒适日常居家服';
   const scene = chooseInitialSceneForHour(hour, contract.rhythm);
   // A retried hook may run after reload or at another local time. Reuse the
@@ -173,7 +190,8 @@ export async function handlePersonaLifecycleAfterToolCall(deps: {
     local_date: localDate,
     timezone,
     location,
-    ...(city ? { city } : {}),
+    capture: { view: 'interior', mirror: 'unknown' },
+    ...(city ? { city: city.city, city_id: city.id } : {}),
     action: scene.action,
     activity_mode: scene.activityMode,
     appearance,

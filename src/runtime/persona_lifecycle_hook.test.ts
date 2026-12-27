@@ -7,6 +7,27 @@ import { TimelineEventV3 } from '../lib/types';
 import { PERSONA_LIFECYCLE_PROTOCOL, handlePersonaLifecycleAfterToolCall } from './persona_lifecycle_hook';
 
 describe('handlePersonaLifecycleAfterToolCall (HER-6)', () => {
+  it('keeps appearance but suppresses an unverified legacy city and related environment', async () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'her-legacy-city-'));
+    try {
+      const store = new TimelineEventStore(createInMemoryKeyedStoreV2<TimelineEventV3>());
+      const event = {
+        toolName: 'persona_commit_initialization',
+        result: { ok: true, lifecycle_event: {
+          protocol: PERSONA_LIFECYCLE_PROTOCOL, action: 'initialized', home_city: '京都',
+          home_timezone: 'Asia/Tokyo', home_city_id: 'CN-330100', base_environment: '未经核对的旧住址',
+          default_home_style: '棉衬衫',
+        } },
+      };
+      const result = await handlePersonaLifecycleAfterToolCall({ event, workspaceDir: ws, eventStore: store });
+      const seeded = await store.getEventById(result.eventId!);
+      expect(seeded).toMatchObject({ location: '家中', appearance: '棉衬衫' });
+      expect(seeded).not.toHaveProperty('city');
+      expect(seeded).not.toHaveProperty('city_id');
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
   it('seeds an initial active timeline event in persona home_timezone on initialization and truncates prior on rebuild', async () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'her-init-hook-'));
     try {

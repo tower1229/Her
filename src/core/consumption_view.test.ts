@@ -1,4 +1,5 @@
 import {
+  buildConsumptionSceneFromEvent,
   buildEmptyConsumptionView,
   buildPresentConsumptionView,
   defaultDurationForActivityMode,
@@ -6,6 +7,23 @@ import {
 import { TimelineEventV3 } from '../lib/types';
 
 describe('consumption_view — Stella-Selfie visual contract (TC-09)', () => {
+  it('keeps the home in 上海市 indoors and respects an explicit outdoor scene', () => {
+    const home: TimelineEventV3 = {
+      schema_version: '3.0', event_id: 'evt-home', timestamp: '2026-12-27T13:00:00+08:00', local_date: '2026-12-27',
+      timezone: 'Asia/Shanghai', location: '家中客厅 · 上海市 · 菜场旁', city: '上海', action: '休息',
+      capture: { view: 'interior', mirror: 'unknown' }, activity_mode: 'rest', appearance: '浅色家居服。',
+      emotion_primary: '平静', estimated_duration_minutes: 30, status: 'active',
+      source: 'async_agent_end', confidence: 0.9, fingerprint: 'fp-home',
+    };
+    const scene = buildConsumptionSceneFromEvent(home);
+    expect(scene.lighting_hint).toMatch(/indoor/);
+    expect(scene.location_props ?? []).toEqual([]);
+    expect(scene.summary).not.toContain('。，');
+    const outside = buildConsumptionSceneFromEvent({ ...home, location: '购物中心步行区',
+      capture: { view: 'outdoor', mirror: 'unavailable' } });
+    expect(outside.lighting_hint).toMatch(/outdoor/);
+  });
+
   it('preserves persisted visual fields (lighting, framing, props, mood, parent_event) into scene & selfie_ready', () => {
     const event: TimelineEventV3 = {
       schema_version: '3.0',

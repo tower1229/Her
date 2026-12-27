@@ -38,7 +38,7 @@
     "setup:workspace": "node ./scripts/setup-openclaw-workspace.mjs",
     "doctor:workspace": "node ./scripts/doctor-openclaw-workspace.mjs",
     "sync:local-openclaw": "node ./scripts/sync-local-openclaw.mjs",
-    "verify": "npm run test:deps && npm run typecheck && npm run build && npm run test:unit",
+    "verify": "node scripts/vendor-stella.mjs && npm run test:deps && npm run typecheck && npm run build && npm run test:unit",
     "pack:plugin": "npm pack",
     "release": "node ./scripts/release.mjs",
     "release:clawhub": "node ./scripts/release-clawhub.mjs"
@@ -101,6 +101,8 @@
     "scripts/setup-openclaw-workspace.mjs",
     "skills",
     "assets/icon.png",
+    "assets/cities.json",
+    "assets/cities.md",
     "docs",
     "CHANGELOG.md",
     "openclaw.plugin.json",

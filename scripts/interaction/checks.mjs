@@ -4,6 +4,7 @@ import { mock } from 'node:test';
 import path from 'node:path';
 import { MAIN, MARK, PERSONA, TIMELINE, SCENE, initialize, openHost, readProducedFields } from './host.mjs';
 import { chatSamples, greetingSamples } from './samples.mjs';
+import { checkSelfie } from './selfie.mjs';
 
 const hour = 3_600_000;
 const noon = Date.parse('2026-12-26T14:00:00+08:00');
@@ -68,6 +69,7 @@ async function greetingChecks(host, mode, partial) {
 
 async function editChecks(host, user) {
   const original = read(host.file(profile));
+  // The host projects an explicitly selected value for legacy readers.
   assert.match(original, /closeness_preference: proactive/);
   const memoryFile = host.file('MEMORY.md');
   fs.appendFileSync(memoryFile, '\n以前的偏好是主动再问一句。\n');
@@ -110,8 +112,11 @@ async function editChecks(host, user) {
   host.user(user);
 }
 
-async function recoveryChecks(host, pauseRequest) {
-  const patch = { type: 'career_change', occupation_style: '独立绘本编辑' };
+async function relocationChecks(host, pauseRequest, failWrite = false) {
+  const old = (await host.tool('timeline_resolve', { query: '现在', mode: 'read_only_fast' })).result;
+  assert.equal(old.result.consumption.scene.city, '上海');
+  mock.timers.tick(60_000);
+  const patch = { type: 'relocation', city: '杭州' };
   const { raw, result } = await host.tool('timeline_transition', {
     ...SCENE, location: '画室窗边', action: '整理速写', mode: 'interrupt', personaPatch: patch,
   });
@@ -119,25 +124,34 @@ async function recoveryChecks(host, pauseRequest) {
   const deliver = toolName => host.hook(PERSONA, 'after_tool_call', { toolName, result: raw });
   await deliver('unknown');
   assert.equal(JSON.parse(await host.command('persona', 'status')).revision, 1);
-  const rename = fs.renameSync;
-  const fault = mock.method(fs, 'renameSync', (from, to) => {
-    if (to === host.file(profile)) throw new Error('simulated disk full');
-    return rename(from, to);
-  });
-  try {
-    await deliver('timeline_transition');
-    assert.equal(JSON.parse(await host.command('persona', 'doctor')).healthy, false);
-    assert.ok(!(await host.prompt('你好'))[PERSONA].includes(MARK));
-  } finally {
-    fault.mock.restore();
+  if (failWrite) {
+    const rename = fs.renameSync;
+    const fault = mock.method(fs, 'renameSync', (from, to) => {
+      if (to === host.file(profile)) throw new Error('simulated disk full');
+      return rename(from, to);
+    });
+    try {
+      await deliver('timeline_transition');
+      assert.equal(JSON.parse(await host.command('persona', 'doctor')).healthy, false);
+      assert.ok(!(await host.prompt('你好'))[PERSONA].includes(MARK));
+      assert.match(read(host.file(profile)), /home_city: 上海/);
+    } finally {
+      fault.mock.restore();
+    }
+    return;
   }
-  assert.equal(JSON.parse(await host.command('persona', 'recover')).ok, true);
   await deliver('timeline_transition');
   assert.equal(JSON.parse(await host.command('persona', 'status')).revision, 2);
-  assert.match(read(host.file(profile)), /独立绘本编辑/);
-  const recovered = await host.prompt('你现在在干嘛？');
-  assert.match(recovered[TIMELINE], /独立绘本编辑/);
-  assert.ok(recovered[PERSONA].includes(MARK));
+  assert.match(read(host.file(profile)), /home_city: 杭州/);
+  assert.match(read(host.file('IDENTITY.md')), /City: 杭州/);
+  const fresh = (await host.tool('timeline_resolve', { query: '现在', mode: 'read_only_fast' })).result;
+  assert.equal(fresh.result.consumption.scene.city, '杭州');
+  const past = await host.hook(TIMELINE, 'before_prompt_build', { prompt: '刚才在哪？', messages: [] }, host.ctx);
+  assert.match(past.prependContext, /整理水彩颜料盘/);
+  assert.equal(old.result.consumption.scene.city, '上海');
+  const updated = await host.prompt('你现在在干嘛？');
+  assert.match(updated[TIMELINE], /杭州/);
+  assert.ok(updated[PERSONA].includes(MARK));
   await inbound(host, pauseRequest, noon - 6 * hour);
   await inbound(host, '帮我理清这个问题', noon - 5 * hour);
   assert.ok((await host.prompt('帮我理清这个问题'))[PERSONA].includes(MARK));
@@ -179,8 +193,18 @@ async function compatibility(settings, host, init) {
 
 async function exercise(settings, host) {
   const { fixture, mode } = settings;
-  const { draft, partial } = JSON.parse(read(fixture));
-  const init = mode === 'timeline' ? null : await initialize(host, draft);
+  const { draft, legacyDraft, partial, menus } = JSON.parse(read(fixture));
+  if (mode === 'oldPersona') assert.ok(legacyDraft, 'Re-export the fixture for the pre-sampling persona');
+  const sample = menus[mode === 'skip' ? 0 : mode === 'partial' ? 1 : 2];
+  const init = mode === 'timeline' ? null : await initialize(host, sample.draft ?? draft, mode === 'oldPersona' ? legacyDraft : undefined,
+    sample.answers, mode === 'selfie' ? 'US/WA/Seattle' : 'CN/上海');
+  if (mode === 'skip' || mode === 'partial') {
+    const fields = readProducedFields(init.user);
+    assert.equal(Object.keys(fields).length, mode === 'skip' ? 0 : 1);
+    const injected = (await host.prompt('有点低落'))[PERSONA];
+    assert.equal(injected.includes(MARK), mode === 'partial');
+    return { fields };
+  }
   if (mode === 'persona') {
     const samples = await chatSamples(host, mode);
     host.user(init.user);
@@ -198,6 +222,10 @@ async function exercise(settings, host) {
     await host.hook(TIMELINE, 'after_tool_call', init.event);
     assert.equal(JSON.parse(await host.command('timeline')).recent_count, 1);
   }
+  if (mode === 'selfie') return checkSelfie(settings, host, init, iso => {
+    if (iso) mock.timers.setTime(Date.parse(iso));
+    else mock.timers.tick(60_000);
+  });
   mock.timers.setTime(noon);
   await host.tool('timeline_transition', { ...SCENE, mode: init ? 'interrupt' : 'append' });
   const { result } = await host.tool('timeline_resolve', { query: '现在', mode: 'read_only_fast' });
@@ -205,6 +233,10 @@ async function exercise(settings, host) {
   const scene = result.result.consumption.scene;
   assert.equal(scene.location, SCENE.location);
   if (!init) return { samples: await greetingChecks(host, mode, partial) };
+  if (mode === 'writeFailure') {
+    await relocationChecks(host, undefined, true);
+    return { simulatedFailure: true };
+  }
   const prompts = await host.prompt('有点低落，没整理好怎么说。');
   assert.equal(prompts[PERSONA].split(MARK).length, 2);
   assert.match(prompts[TIMELINE], /TIMELINE_V3_GUIDANCE/);
@@ -214,14 +246,14 @@ async function exercise(settings, host) {
     samples.push(...await chatSamples(host, mode), ...await greetingChecks(host, mode, partial));
   }
   await editChecks(host, init.user);
-  await recoveryChecks(host, mode === 'both' ? '今天别主动联系我。只回复“好的”。' : '今天别主动联系我，只回复好的。');
+  await relocationChecks(host, mode === 'both' ? '今天别主动联系我。只回复“好的”。' : '今天别主动联系我，只回复好的。');
   return { samples, prompts, scene: [scene.location, scene.action] };
 }
 
 const settings = JSON.parse(read(process.argv[2]));
 try {
   const host = await openHost(settings);
-  mock.timers.enable({ apis: ['Date'], now: noon - 60_000 });
+  mock.timers.enable({ apis: ['Date'], now: settings.mode === 'selfie' ? Date.parse('2026-12-27T08:21:00Z') : noon - 60_000 });
   if (process.argv.includes('--restart')) {
     await checkRestart(settings, host);
   } else {

@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import { resolveCity } from '../geography';
 import * as path from 'node:path';
 import { ALLOWED_RHYTHM_ACTIVITY_KEY_SET, isValidRhythmWindowValue, type RhythmWindowPatchValue } from './rhythm_windows';
 export { ALLOWED_RHYTHM_ACTIVITY_KEYS, type RhythmWindowPatchValue, type RhythmWindowRange } from './rhythm_windows';
@@ -115,10 +116,13 @@ export function normalizePersonaPatchV1(value: unknown): PersonaPatchV1 | null {
 
   switch (raw.type) {
     case 'relocation': {
-      const city = cleanString(raw.city);
-      return city ? nonEmptyPatch({
-        type: raw.type, city, country: cleanString(raw.country), timezone: cleanString(raw.timezone),
-      }) : null;
+      if (typeof raw.city !== 'string' || (raw.country !== undefined && typeof raw.country !== 'string') ||
+          (raw.timezone !== undefined && typeof raw.timezone !== 'string')) return null;
+      if (raw.timezone && /[\r\n]/.test(raw.timezone)) return null;
+      if (!resolveCity({ city: raw.city, country: raw.country, timezone: raw.timezone?.trim() })) return null;
+      return nonEmptyPatch({
+        type: raw.type, city: raw.city.trim(), country: cleanString(raw.country), timezone: cleanString(raw.timezone),
+      });
     }
     case 'career_change': {
       const occupation = cleanString(raw.occupation_style);

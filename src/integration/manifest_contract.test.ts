@@ -24,6 +24,7 @@ describe('manifest, metadata, package files, and setup configSchema contract', (
     expect(pkg.version).toBe(TIMELINE_PLUGIN_VERSION);
     expect(manifest.version).toBe(TIMELINE_PLUGIN_VERSION);
 
+    expect(manifest.contracts?.conversationAccess).toEqual(['read']);
     expect(manifest.contracts?.tools).toEqual([...TIMELINE_TOOL_NAMES]);
     expect(manifest.skills).toEqual([...TIMELINE_SKILL_PATHS]);
     for (const skillPath of TIMELINE_SKILL_PATHS) {

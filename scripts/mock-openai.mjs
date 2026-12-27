@@ -15,12 +15,18 @@ async function reply(body) {
   const userText = slice => slice.filter(m => m.role === 'user').map(m => modelText(m.content)).join('\n');
   const lastUser = [...messages].reverse().find((m) => m.role === 'user');
   const rawUserText = modelText(lastUser?.content);
-  const cleanUserText = rawUserText.replace(/\[TIMELINE_V3_CONTEXT\][\s\S]*?\[\/TIMELINE_V3_CONTEXT\]/g, '').trim();
+  const cleanUserText = userText(messages.slice(turnStart)).replace(/\[TIMELINE_V3_CONTEXT\][\s\S]*?\[\/TIMELINE_V3_CONTEXT\]/g, '').trim();
+  const isResolver = sys.includes('Timeline v3 unified temporal resolver');
   const isExtractor = sys.includes('background Timeline v3 lived-fact extractor');
 
   let content = '现在在家中书房看书。';
   let toolCalls = null;
-  if (isExtractor) {
+  const early = { city: '京都', location: '街边', action: '已经到了京都街边', activity_mode: 'transition' };
+  if (isResolver) {
+    content = JSON.stringify({ request_type: 'now', action: 'generate_new_fact', generated_event: early });
+  } else if (isExtractor && rawUserText.includes('已经到了京都街边')) {
+    content = JSON.stringify({ has_new_event: true, event: early });
+  } else if (isExtractor) {
     await pause(500); // Verify non-blocking agent_end
     content = rawUserText.includes('阳台')
       ? JSON.stringify({
@@ -39,7 +45,12 @@ async function reply(body) {
         })
       : JSON.stringify({ has_new_event: false });
   } else if (messages.at(-1)?.role === 'tool') {
-    content = '好呀，我换件外套陪你去楼下公园散步。';
+    const last = messages.at(-1);
+    const name = messages.findLast(m => m.tool_calls?.length)?.tool_calls?.at(-1)?.function?.name;
+    // The host may ask for a final answer after a tool error. Preserve the actual failure.
+    content = name === 'stella_selfie' ? modelText(last.content) : '好呀，我换件外套陪你去楼下公园散步。';
+  } else if (cleanUserText.includes('模拟提前抵达')) {
+    content = '已经到了京都街边。';
   } else if (cleanUserText.includes('陪我出去散步')) {
     content = '';
     toolCalls = [{
@@ -64,7 +75,7 @@ async function reply(body) {
   return {
     content, toolCalls,
     request: {
-      kind: isExtractor ? 'extractor' : 'main',
+      kind: isExtractor ? 'extractor' : isResolver ? 'resolve' : 'main',
       systemText: sys,
       rawUserText,
       turnUserText: userText(messages.slice(turnStart)),
@@ -99,6 +110,7 @@ function sendCompletion(res, body, { content, toolCalls }, id) {
 
 export async function startMockOpenAiServer() {
   const requests = [];
+  const actions = [];
   const server = http.createServer(async (req, res) => {
     if (req.method !== 'POST' || !req.url?.includes('/chat/completions')) {
       res.writeHead(404).end();
@@ -114,6 +126,22 @@ export async function startMockOpenAiServer() {
       }
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const response = await reply(body);
+      const available = body.tools?.map(t => t.function?.name ?? t.name) ?? [];
+      // During long WebChat runs the host can also run a memory-only turn.
+      // It must not consume the next scripted action for the user's chat.
+      if (response.request.kind === 'main' && available.length === 2 && available.includes('read') && available.includes('write')) {
+        response.request.kind = 'maintenance';
+        response.content = 'NO_REPLY';
+        response.toolCalls = null;
+      }
+      if (response.request.kind === 'main' && actions.length) {
+        const { name, args } = actions.shift();
+        response.content = '';
+        response.toolCalls = [{ id: 'call_' + requests.length, type: 'function',
+          function: { name, arguments: JSON.stringify(args) } }];
+        response.request.toolCalls = [name];
+      }
+      response.request.available = available;
       requests.push(response.request);
       sendCompletion(res, body, response, 'cmpl-' + requests.length);
     } catch {
@@ -127,6 +155,7 @@ export async function startMockOpenAiServer() {
   return {
     baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1',
     requests,
+    actions,
     close: () => new Promise(resolve => {
       server.close(resolve);
       server.closeAllConnections();

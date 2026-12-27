@@ -7,6 +7,7 @@ import {
 import { ActivityMode } from '../lib/timeline_semantics';
 import { parseTimestampParts } from '../lib/time-utils';
 import { buildWorldRhythmSlot } from './world_rhythm';
+import { projectEpisode } from './scene_city';
 
 export const READ_ONLY_FAST_EMPTY_DEBOUNCE_MINUTES = 30;
 
@@ -48,7 +49,8 @@ function deriveLightingHint(event: TimelineEventV3, timeOfDay: string): string {
   if (/window|窗|阳台|balcony|cafe|咖啡/.test(loc)) {
     return timeOfDay === 'evening' ? 'warm sunset backlight through window' : 'soft natural window light';
   }
-  if (/park|公园|street|街|river|江|湖|海|beach|outdoor|户外|散步|跑步/.test(loc)) {
+  if (event.capture?.view === 'outdoor' || (event.capture?.view !== 'interior' &&
+      /park|公园|street|街边|步行街|river|[江湖海][畔岸边滩]|beach|outdoor|户外|散步|跑步/.test(loc))) {
     if (timeOfDay === 'morning') return 'crisp morning daylight';
     if (timeOfDay === 'afternoon') return 'bright natural outdoor daylight';
     if (timeOfDay === 'evening') return 'warm golden-hour outdoor light';
@@ -79,7 +81,7 @@ function deriveLocationProps(event: TimelineEventV3): string[] {
   if (/书房|desk|study|笔记本|看书|工作/.test(combined)) props.push('desk', 'notebook');
   if (/咖啡|cafe|茶|tea|乌龙/.test(combined)) props.push('cup');
   if (/阳台|window|窗/.test(combined)) props.push('window frame');
-  if (/公园|street|散步|海|湖/.test(combined)) props.push('trees', 'walkway');
+  if (event.capture?.view !== 'interior' && /公园|street|散步|[海湖][边畔岸]/.test(combined)) props.push('trees', 'walkway');
   if (/健身|gym|跑步|打球/.test(combined)) props.push('sports gear');
   return props;
 }
@@ -115,19 +117,21 @@ function formatLocationWithCity(location: string, city?: string): string {
 }
 
 export function buildConsumptionSceneFromEvent(
-  event: TimelineEventV3,
-  options?: { continuityRelation?: string; fallbackCity?: string },
+  source: TimelineEventV3,
+  options?: { continuityRelation?: string },
 ): TimelineConsumptionScene {
+  const { event, city } = projectEpisode(source);
   const timeOfDay = inferTimeOfDay(event.timestamp);
-  const city = event.city?.trim() || options?.fallbackCity?.trim() || undefined;
   const lightingHint = deriveLightingHint(event, timeOfDay);
   const framingHint = deriveFramingHint(event);
   const locationProps = deriveLocationProps(event);
   const environmentMood = deriveEnvironmentMood(event, timeOfDay);
   const socialContext = deriveSocialContext(event);
-  const summary = `${event.location}，${event.action}（穿着：${event.appearance}，情绪：${event.emotion_primary}）`;
+  const summary = `${event.location}，${event.action}（穿着：${event.appearance.replace(/[。.!！]+$/, '')}，情绪：${event.emotion_primary}）`;
 
   return {
+    ...(event.place && city && event.place.city_id === city.id ? { place: event.place } : {}),
+    ...(event.capture ? { capture: event.capture } : {}),
     location: event.location,
     activity: event.action,
     emotion_primary: event.emotion_primary,
@@ -135,7 +139,7 @@ export function buildConsumptionSceneFromEvent(
     appearance: event.appearance,
     time_of_day: timeOfDay,
     summary,
-    ...(city ? { city } : {}),
+    ...(city ? { city: city.city, city_id: city.id, city_selector: city.selector } : {}),
     calendar_date: event.local_date,
     local_timestamp: event.timestamp,
     timezone: event.timezone,
@@ -190,11 +194,9 @@ export function buildPresentConsumptionView(params: {
   event: TimelineEventV3;
   continuity?: { judged: boolean; is_continuing: boolean; reason?: string };
   continuityRelation?: string;
-  fallbackCity?: string;
 }): TimelineConsumptionView {
   const scene = buildConsumptionSceneFromEvent(params.event, {
     continuityRelation: params.continuityRelation,
-    fallbackCity: params.fallbackCity,
   });
   const selfieReady = buildSelfieReadyFromScene(scene);
 

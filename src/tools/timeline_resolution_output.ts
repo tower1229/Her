@@ -1,5 +1,6 @@
 import { buildEmptyConsumptionView, buildPresentConsumptionView, READ_ONLY_FAST_EMPTY_DEBOUNCE_MINUTES } from '../core/consumption_view';
 import type { TimelineAnchor } from '../core/event_candidate';
+import { verifiedEpisode } from '../core/scene_city';
 import { buildTraceV3, makeTraceId, type TimelineTraceV3 } from '../core/trace';
 import type { TimelineConsumptionView, TimelineEventV3 } from '../lib/types';
 import { appendTraceLog } from '../storage/trace_log';
@@ -49,7 +50,6 @@ export interface ResolutionDetails {
   preset: string;
   note: string;
   fast?: boolean;
-  fallbackCity?: string;
   decision?: LlmResolveDecision;
 }
 
@@ -61,7 +61,7 @@ export interface ResolutionOutputOptions {
 }
 
 function consumptionFor(result: Resolution, details: ResolutionDetails): TimelineConsumptionView {
-  const { preset, fast, decision, fallbackCity, note } = details;
+  const { preset, fast, decision, note } = details;
   const interpretation = decision?.time_interpretation;
   const query = {
     preset, semanticTarget: preset, resolutionMode: result.mode,
@@ -78,7 +78,7 @@ function consumptionFor(result: Resolution, details: ResolutionDetails): Timelin
     reason: typeof continuity.reason === 'string' ? continuity.reason : undefined,
   };
   return buildPresentConsumptionView({
-    ...query, event: result.event, fallbackCity,
+    ...query, event: result.event,
     sourceType: result.mode === 'generated_new' ? 'generated' : 'canon',
     ...(fast ? {
       timeInterpretation: 'Current active timeline event reused with zero LLM calls.',
@@ -134,7 +134,7 @@ export function resolutionOutput(
         ...(fast && !event ? { debounce_minutes: READ_ONLY_FAST_EMPTY_DEBOUNCE_MINUTES } : {}),
       },
       consumption: consumptionFor(resolution, details),
-      episodes: event ? [event] : [],
+      episodes: event ? [verifiedEpisode(event)] : [],
     },
     notes: [note],
   };

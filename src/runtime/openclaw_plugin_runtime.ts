@@ -1,6 +1,10 @@
 import * as path from 'node:path';
+import { prepareLifeWindow } from './life_window';
+import { createPhotoBinding, photoGuidance } from './selfie';
+import { formatTimestampInTimeZone } from '../lib/time-utils';
 import { KeyedAsyncQueue, type AnyAgentTool, type OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
 import { isPrivateInbound } from '../engagement/contact_scope';
+import { verifiedEpisode } from '../core/scene_city';
 import { readInteractionPreferences } from '../engagement/interaction_preferences';
 import { verifyHeartbeatRoute } from './heartbeat_route';
 import { buildConversationStickinessFromMessages, extractMessageText, messageRole } from '../core/conversation_context';
@@ -19,7 +23,7 @@ import {
 import { TIMELINE_PLUGIN_ID, TIMELINE_PLUGIN_VERSION } from '../plugin_metadata';
 import { timelineResolve, timelineResolveToolSpec, type TimelineResolveInput } from '../tools/timeline_resolve';
 import { timelineTransition, timelineTransitionToolSpec, type TimelineTransitionInput } from '../tools/timeline_transition';
-import { PERSONA_TURN_TOOLS, runBackgroundExtraction } from './background_extractor';
+import { PERSONA_TURN_TOOLS, SKIP_EXTRACTION_TOOLS, runBackgroundExtraction } from './background_extractor';
 import { handlePersonaLifecycleAfterToolCall } from './persona_lifecycle_hook';
 import { createTimelineRuntime, resolveWorkspaceDir, type TimelineRuntime } from './timeline_scope';
 
@@ -32,7 +36,9 @@ function wrapToolPayload(payload: unknown) {
   };
 }
 
-function registerTools(api: OpenClawPluginApi, { scope }: TimelineRuntime): void {
+function registerTools(api: OpenClawPluginApi, runtime: TimelineRuntime): void {
+  const { scope } = runtime;
+  const photos = createPhotoBinding(api, runtime);
   api.registerTool(ctx => ({
     label: timelineResolveToolSpec.name,
     name: timelineResolveToolSpec.name,
@@ -46,12 +52,15 @@ function registerTools(api: OpenClawPluginApi, { scope }: TimelineRuntime): void
 
   api.registerTool(ctx => ({
     label: timelineTransitionToolSpec.name,
+    catalogMode: 'direct-only',
     name: timelineTransitionToolSpec.name,
     description: timelineTransitionToolSpec.description,
     parameters: timelineTransitionToolSpec.inputSchema as AnyAgentTool['parameters'],
     outputSchema: timelineTransitionToolSpec.outputSchema,
     async execute(_callId: string, params: unknown) {
-      return wrapToolPayload(await timelineTransition((params ?? {}) as TimelineTransitionInput, scope(ctx)));
+      const result = await timelineTransition((params ?? {}) as TimelineTransitionInput, scope(ctx));
+      photos?.record(ctx, result);
+      return wrapToolPayload(result);
     },
   }));
 }
@@ -59,7 +68,7 @@ function registerTools(api: OpenClawPluginApi, { scope }: TimelineRuntime): void
 function registerMemory(api: OpenClawPluginApi, { scope, config }: TimelineRuntime): void {
   if (typeof api.registerMemoryPromptSupplement === 'function') {
     api.registerMemoryPromptSupplement(() => [
-      `Timeline v3: Recent ${config.promptTimelineLookbackHours}h lived events and active scene anchors are injected automatically; use timeline_resolve for older history or selfie visual anchors, and timeline_transition for explicit state changes.`,
+      `Timeline v3: Recent ${config.promptTimelineLookbackHours}h lived events and active scene anchors are injected automatically; use timeline_resolve for older history, and timeline_transition for explicit state changes.`,
     ]);
   }
 
@@ -144,11 +153,14 @@ function registerPromptContext(api: OpenClawPluginApi, { scope, config }: Timeli
     try {
       const { store, personaContext, currentTime, lookbackHours } = scope(ctx);
       const { contract } = await personaContext();
-      const { now, timezone } = await currentTime();
-      const window = await store.listRecentWindow(now, lookbackHours);
+      const anchor = await currentTime();
+      const window = await prepareLifeWindow(store, anchor, contract, lookbackHours,
+        !ctx.hookInvocation?.cacheOnly && ctx.trigger === 'user');
+      const local = (window.activeInstant ?? window.activeMacro)?.timezone;
+      const { now, timezone } = local ? formatTimestampInTimeZone(new Date(anchor.now), local) : anchor;
       const messages = event.messages ?? [];
       const prompt = event.prompt?.trim() || extractMessageText(messages.findLast(msg => messageRole(msg) === 'user'));
-      const guidance = buildStaticTimelineSystemGuidance();
+      const guidance = buildStaticTimelineSystemGuidance() + photoGuidance(api);
       if (!shouldInjectDetailedTimelineContext(prompt)) {
         const note = buildSilentBackgroundNote(window.activeInstant, window.activeMacro);
         return { prependSystemContext: note ? guidance + '\n' + note : guidance };
@@ -165,8 +177,8 @@ function registerPromptContext(api: OpenClawPluginApi, { scope, config }: Timeli
         }),
       };
     } catch {
-      api.logger?.debug?.('Timeline prompt context unavailable.');
-      return undefined;
+      api.logger?.warn?.('Timeline prompt context unavailable.');
+      return { prependSystemContext: 'Timeline unavailable. If this turn depends on it, report the failure instead of claiming a new scene or arrival.' };
     }
   }, { priority: 0 });
 }
@@ -184,11 +196,11 @@ function extractionFailure(error: unknown): string {
   return 'unknown';
 }
 
-function registerExtraction(api: OpenClawPluginApi, { scope, config }: TimelineRuntime, personaRuns: Set<string>): void {
+function registerExtraction(api: OpenClawPluginApi, { scope, config }: TimelineRuntime, skipExtractionRuns: Set<string>): void {
   const queue = new KeyedAsyncQueue();
   api.on('agent_end', async (event, ctx) => {
     const runId = event.runId || ctx.runId;
-    if (runId && personaRuns.delete(runId)) return;
+    if (runId && skipExtractionRuns.delete(runId)) return;
     if (!config.enableAsyncExtraction || !event?.success) return;
     try {
       const invocation = scope(ctx);
@@ -252,7 +264,8 @@ function registerGreetings(api: OpenClawPluginApi, { scope }: TimelineRuntime): 
         activeTimelineEvent: async () => {
           const { now } = await currentTime();
           const window = await store.listRecentWindow(now, 24);
-          return window.activeInstant ?? window.activeMacro;
+          const active = window.activeInstant ?? window.activeMacro;
+          return active && verifiedEpisode(active);
         },
         personaContract: async () => {
           const { contract, trace } = await personaContext();
@@ -279,22 +292,22 @@ function registerGreetings(api: OpenClawPluginApi, { scope }: TimelineRuntime): 
   });
 }
 
-function registerPersonaLifecycle(api: OpenClawPluginApi, { scope }: TimelineRuntime, personaRuns: Set<string>): void {
+function registerToolEffects(api: OpenClawPluginApi, { scope }: TimelineRuntime, skipExtractionRuns: Set<string>): void {
   api.on(
     'after_tool_call',
     async (event, ctx) => {
       // Code mode may omit nested tool calls from agent_end messages.
       // Keep only bounded run IDs, never a session-wide suspension.
-      if (!PERSONA_TURN_TOOLS.some(name => name === event.toolName)) return;
+      if (!SKIP_EXTRACTION_TOOLS.includes(event.toolName)) return;
       const runId = event.runId || ctx.runId;
       if (runId) {
-        personaRuns.add(runId);
-        if (personaRuns.size > 512) {
-          const oldest = personaRuns.values().next().value;
-          if (oldest) personaRuns.delete(oldest);
+        skipExtractionRuns.add(runId);
+        if (skipExtractionRuns.size > 512) {
+          const oldest = skipExtractionRuns.values().next().value;
+          if (oldest) skipExtractionRuns.delete(oldest);
         }
       }
-      if (event.toolName === 'persona_interview_advance') return;
+      if (!PERSONA_TURN_TOOLS.some(name => name === event.toolName) || event.toolName === 'persona_interview_advance') return;
       try {
         const { workspaceDir, agentId, store } = scope(ctx);
         const res = await handlePersonaLifecycleAfterToolCall({
@@ -312,7 +325,7 @@ function registerPersonaLifecycle(api: OpenClawPluginApi, { scope }: TimelineRun
         api.logger?.warn?.('Timeline persona lifecycle hook failed.');
       }
     },
-    { matcher: PERSONA_TURN_TOOLS },
+    { matcher: SKIP_EXTRACTION_TOOLS },
   );
 }
 
@@ -322,8 +335,8 @@ export function registerTimelineV3Plugin(api: OpenClawPluginApi): void {
   registerMemory(api, runtime);
   registerStatusCommand(api, runtime);
   registerPromptContext(api, runtime);
-  const personaRuns = new Set<string>();
-  registerExtraction(api, runtime, personaRuns);
+  const skipExtractionRuns = new Set<string>();
+  registerExtraction(api, runtime, skipExtractionRuns);
   registerGreetings(api, runtime);
-  registerPersonaLifecycle(api, runtime, personaRuns);
+  registerToolEffects(api, runtime, skipExtractionRuns);
 }

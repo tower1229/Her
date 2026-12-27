@@ -7,6 +7,22 @@ import type { LlmJsonClient, LlmJsonRequest } from './llm_json_client';
 
 describe('runBackgroundExtraction (TC-07)', () => {
   it.each([
+    { role: 'assistant', tool_calls: [{ function: { name: 'image_generate' } }] },
+    { role: 'toolResult', toolName: 'image_generate' },
+    { role: 'custom', customType: 'openclaw.nested-tool.v1', details: { toolName: 'image_generate' } },
+  ])('does not convert a photo or caption into a lived event %j', async tool => {
+    const deps = {
+      store: new TimelineEventStore(createInMemoryKeyedStoreV2<TimelineEventV3>()),
+      currentTime: jest.fn(), personaContext: jest.fn(), llmClient: { completeJson: jest.fn() },
+    };
+    const result = await runBackgroundExtraction({ messages: [
+      { role: 'user', content: '拍张旅行照' }, tool, { role: 'assistant', content: '在江边散步。' },
+    ] }, deps);
+    expect(result).toMatchObject({ written: false, reason: 'image_turn' });
+    expect(deps.currentTime).not.toHaveBeenCalled();
+    expect(deps.llmClient.completeJson).not.toHaveBeenCalled();
+  });
+  it.each([
     { role: 'assistant', tool_calls: [null, { function: { name: 'timeline_resolve' } }] },
     { role: 'assistant', tool_calls: [{ name: 'timeline_transition' }] },
     { role: 'tool', tool_name: 'timeline_transition' },

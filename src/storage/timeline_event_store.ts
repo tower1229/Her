@@ -66,7 +66,7 @@ function truncated(event: TimelineEventV3, endedAt: string): TimelineEventV3 {
 
 export function searchableText(event: TimelineEventV3): string {
   return [
-    event.location, event.city, event.action, event.appearance, event.emotion_primary, event.emotion_secondary,
+      event.location, event.city, event.place?.name, event.action, event.appearance, event.emotion_primary, event.emotion_secondary,
     event.environment_mood, event.parent_event_phase, ...(event.location_props || []),
   ].filter(Boolean).join(' ').toLowerCase();
 }
@@ -196,7 +196,8 @@ export class TimelineEventStore {
   private async findDuplicate(event: TimelineEventV3, minutes: number): Promise<TimelineEventV3 | undefined> {
     const start = parseInstantMs(event.timestamp);
     for await (const row of this.scan(start - minutes * MINUTE, start + MINUTE)) {
-      if (row.fingerprint === event.fingerprint || (row.location === event.location && row.action === event.action)) {
+      if (row.appearance === event.appearance && row.city_id === event.city_id && row.place?.id === event.place?.id &&
+          (row.fingerprint === event.fingerprint || (row.location === event.location && row.action === event.action))) {
         return row;
       }
     }

@@ -147,6 +147,7 @@ async function send(client, signal, sessionKey, message) {
   assert.equal(receipt.state, 'final');
   assert.equal(receipt.sessionKey, sessionKey);
   assert.ok(receipt.runId);
+  return receipt.message;
 }
 
 async function checkConversation({ sendChat: chat, port, token, mockServer, workspace }) {
@@ -210,6 +211,7 @@ export async function runGatewayE2e(hostRoot, pluginRoot, nodeBin, pluginId, opt
     const { workspace, env, token } = prepareGateway({ temp, nodeBin, port, pluginRoot, pluginId, mockServer, configure: options.configure });
     const args = [path.join(hostRoot, 'openclaw.mjs'), 'gateway', 'run', '--port', String(port), '--bind', 'loopback'];
     const windows = process.platform === 'win32';
+    if (options.clock) args.unshift('--import', new URL('./interaction/test-clock.mjs', import.meta.url).href);
     if (windows) args.unshift('--import', new URL('./gateway-shutdown.mjs', import.meta.url).href);
     gateway = watch(spawn(nodeBin, args, {
       cwd: workspace, env, windowsHide: true, stdio: windows ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore',
@@ -224,13 +226,18 @@ export async function runGatewayE2e(hostRoot, pluginRoot, nodeBin, pluginId, opt
     const sendChat = async (key, message) => {
       const before = mockServer.requests.length;
       try {
-        await send(client, lifetime.signal, key, message);
+        return await send(client, lifetime.signal, key, message);
       } catch (cause) {
         const requests = mockServer.requests.length - before;
         throw new Error('Gateway turn failed after ' + requests + ' local model requests', { cause });
       }
     };
-    return await (options.verify ?? checkConversation)({ sendChat, port, token, mockServer, workspace });
+    const history = async sessionKey => {
+      client.send({ sessionKey, history: true });
+      return (await receive(client, lifetime.signal, 30_000)).messages;
+    };
+    const invoke = (session, tool, args) => invokeTool(port, token, tool, args, session);
+    return await (options.verify ?? checkConversation)({ sendChat, history, invoke, port, token, mockServer, workspace });
   } catch (error) {
     failure = error;
     throw error;

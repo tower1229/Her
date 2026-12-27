@@ -119,9 +119,23 @@
 {"city":"Hangzhou","country":"CN","timezone":"Asia/Shanghai","type":"relocation"}
 ```
 
+## 行程和取景
+
+`timeline_transition` 只提交角色已经接受的行动。`go_shopping`、`go_home` 按同城约 30 分钟模拟。`travel` 目前有西雅图至京都的空铁联程样例，全程 15 小时。时长用于生活模拟，未查询实时班次。使用带时区的 `departAt` 安排未来出发。没有设置时按当前时刻出发。未出发可用 `cancel_trip` 取消。不支持的跨城线路直接说明缺少行程依据。
+
+Her 以绝对时刻比较出发和预计抵达，在下一次正常交互取景前推进。计划未开始仍用原现场，跨国在途时可以没有城市，抵达后按目的地时区显示。只有明确迁居才变更常住地。店名需和城市共同核验。当前公共场所表收录[上海前滩太古里](https://www.swireproperties.com/zh-cn/portfolio/current-developments/taikoo-li-qiantan/)，不代表具体店铺和库存。未知名称不自动上图，明确指定的地点有冲突时需澄清。
+
+- `try_on` 记录试穿品、原穿着和镜面条件。再次试穿替换这一件。`return_item` 恢复原穿着。`leave_shop` 归还仍在试穿的衣物并进入室外步行区。只有 `buy` 确认成交，价格取自已记录的 `priceYuan`。
+- 同一轮先完成转场，再调用 `stella_selfie`。例如 `{"mode":"mirror"}` 由插件核对事件 ID，提取穿搭、光线和可见环境。室内省略城市和场所，室外只提供核实过的地点。没有镜子时说明条件。当前拍照和拉近镜头都不会改写事件。
+- `intent=history` 只查过去事件。试衣检索可以用 `试穿橘色风衣`，记录不足或含糊时不生成。`intent=creative` 使用指定的布景及核实过的可选城市，不读当前场景。回忆和想象都不改变现状。
+
+Her 按 [Stella-Selfie](https://github.com/tower1229/Stella-Selfie) 的 MIT-0 许可内置版本化源码。在开发目录用 `node scripts/vendor-stella.mjs` 验证快照。只有维护者升级时需要运行 `node scripts/vendor-stella.mjs <已审查的源码目录>`，复核两个项目的城市表、模块指纹和联合验收。用户安装包不依赖相邻仓库。
+
 ## 视觉工具如何接入
 
-需要结构化画面时，从 `timeline_resolve` 的 `result.consumption` 读取当前场景、服装与可用的视觉细节。只允许查已有记录时使用 `read_only_fast`。没有可用场景时保留空值，不能把人物的默认穿着说成已证实的当前状态。
+建档事件的可选字段 `home_city_id`、`home_area` 可与城市、国家和时区共同复核。迁居仍使用上面的 v1 补丁和摘要。城市不明或场景城市与迁居目标冲突时，在提交前拒绝。迁居后只采用所属城市匹配的环境描写。
+
+旧版外部工具读取当前场景时先用本轮宿主注入的完整 `[TIMELINE_ACTIVE_SCENE]`，缺失时使用 `read_only_fast`。历史场景用原始事件或时间锚点调用 `read_only`。从 `result.consumption` 取已确认的事实，只有真实转场才调用 `timeline_transition`，然后核对新事件 ID。拍照和改构图不写事件。城市限定名和 ID 单独传给自拍的 `geography`，不把常住地填进不明的旅行或旧场景。
 
 图像生成、头像文件和用户授权归视觉工具或用户自己管理。Her 的初始场景不发起图片生成。视觉工具无需读取 USER 偏好或内部事件存储。字段和空结果见[时间线读取指南](timeline-consumption-protocol.md)。
 

@@ -41,6 +41,31 @@ npm exec --package=stella-timeline-plugin@3.0.0 -- openclaw-timeline-doctor --wo
 openclaw plugins list
 ```
 
+## 启用原生自拍
+
+默认关闭。联动版内含 Stella 的拍照模块。每次请求只从当前 Agent 的私聊取景并返回一张图片。安装前查看插件申请的会话读取能力，接受后才可以在普通对话中推进旅程。已明确禁止读取或提示修改的配置继续生效。
+
+在现有配置中合并所需字段。保留其他插件、模型和工具授权。以下只列出相关部分。
+
+```json
+{
+  "plugins": {
+    "entries": {
+      "stella-timeline-plugin": {
+        "enabled": true,
+        "config": { "selfie": { "enabled": true } }
+      }
+    }
+  },
+  "skills": { "entries": { "stella-selfie": { "enabled": false } } }
+}
+```
+
+1. 使用支持参考图编辑的宿主模型，认证保留在 OpenClaw 中。`selfie.model` 优先于 `agents.defaults.mediaModels.image.primary`。相机只读当前启用入口的配置。
+2. 在工作区的 `IDENTITY.md` 设置 `- Avatar: assets/portrait.jpg`，换成已获授权的本地文件。默认使用一张参考图。可按需设置 `AvatarMaxRefs`、`AvatarBlendEnabled`、`AvatarAllowedRoots`。参考图和画面描述会发给所选图片提供方，可能收费。
+3. 使用受限工具配置时，在目标 Agent 的 `tools.alsoAllow` 追加 `timeline_resolve`、`timeline_transition`、`stella_selfie`。如果还安装了独立插件，将 `plugins.entries.stella-selfie.config.standalone` 设为 `false`。保持脚本授权规则不变，重启网关。
+4. 用测试私聊核对一次现场和回图。问候授权与自拍分开。开启相机不会自动发图。缺少头像或场景时应说明原因。参见[行程和回图约定](tri-component-contract-v2.md#行程和取景)。
+
 ## 怎样确认已经生效
 
 1. **核对配置。** `doctor` 输出 `ok`、`issues`、`warnings` 和 `info`。有错误时退出码非零。缺少可选 PROFILE 会有提示，不影响独立使用。检查 `info.workspaceDir` 和 `info.configPath` 是否指向同一套安装。

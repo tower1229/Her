@@ -1,4 +1,7 @@
 import { isStringList, prepareTimelineEvent, type SceneDraft, type TimelineAnchor } from '../core/event_candidate';
+import { resolveCity, type City } from '../geography';
+import { latestScene, lifeScene, OPERATIONS, type LifeRequest } from '../core/life_scene';
+import { verifiedEpisode } from '../core/scene_city';
 import { buildTraceV3, makeTraceId, type TimelineTraceV3 } from '../core/trace';
 import { ACTIVITY_MODES, type ActivityMode } from '../lib/timeline_semantics';
 import { timestampMillis } from '../lib/timeline-time';
@@ -6,7 +9,7 @@ import { addMinutesToTimestampString } from '../lib/time-utils';
 import { SOCIAL_CONTEXTS, type TimelineEventV3, type TimelineSocialContext } from '../lib/types';
 import { clearPersonaProfileMemo } from '../persona/load_persona_contract';
 import type { PersonaContractV1 } from '../persona/persona_contract';
-import { buildPersonaEffectEmission, type PersonaEffectEmission, type PersonaPatchV1 } from '../persona/persona_effect_exchange';
+import { ALLOWED_PERSONA_PATCH_TYPES, buildPersonaEffectEmission, normalizePersonaPatchV1, type PersonaEffectEmission, type PersonaPatchV1 } from '../persona/persona_effect_exchange';
 import { measureLlmCalls, type LlmJsonClient } from '../runtime/llm_json_client';
 import type { RecentWindowSnapshot, TimelineEventStore } from '../storage/timeline_event_store';
 import { appendTraceLog } from '../storage/trace_log';
@@ -15,7 +18,7 @@ const WRITABLE_MODES = ['interrupt', 'insert_micro_task', 'append'] as const;
 type WritableMode = typeof WRITABLE_MODES[number];
 export type TransitionMode = WritableMode | 'reject';
 
-export interface TimelineTransitionInput {
+export interface TimelineTransitionInput extends LifeRequest {
   directive?: string;
   location?: string;
   city?: string;
@@ -58,6 +61,10 @@ export interface TimelineTransitionOutput {
     truncated_event_id?: string | null;
     parent_event_tag?: string;
     requires_persona_update: boolean;
+    journey?: TimelineEventV3['journey'];
+    appearance: string;
+    place?: string;
+    mirror?: string;
     persona_patch?: PersonaPatchV1;
     persona_patch_digest?: string;
     persona_effect?: PersonaEffectEmission;
@@ -76,6 +83,7 @@ interface TransitionPlan extends SceneDraft {
 
 const TRANSITION_SYSTEM_PROMPT = [
   'You are the Timeline v3 state transition planner.',
+  'Keep location an immediate setting. Put the real city only in city (use CC/area/city if ambiguous). Never infer travel destinations from the home address.',
   'Given user directive, current anchor time, persona, and currently active events, plan a single state transition.',
   'Choose interruption_handling:',
   '- "interrupt": stop current active event and switch to the new activity/location.',
@@ -86,7 +94,7 @@ const TRANSITION_SYSTEM_PROMPT = [
   '- {"type":"relocation","city":"<City>","country":"optional","timezone":"optional"}',
   '- {"type":"career_change","occupation_style":"<Style>"}',
   '- {"type":"durable_rhythm_change","windows":{"sleep":{"start":"01:00","end":"09:00"}}}',
-  '- {"type":"appearance_style_shift","default_home_style":"optional","default_outing_style":"optional","aesthetic_bias":"optional","style_constraints_add":["optional"]}',
+  '- {"type":"appearance_style_shift","default_home_style":"optional","default_outing_style":"optional","default_exercise_style":"optional","aesthetic_bias":"optional","style_constraints_add":["optional"]}',
   '- {"type":"living_environment_change","base_environment":"optional","common_zones_add":["optional"],"plausible_locations_add":["optional"]}',
   '- {"type":"durable_habit_change","long_term_habits_add":["optional"],"durable_commitments_add":["optional"],"important_non_temporal_facts_add":["optional"],"plausible_activities_add":["optional"]}',
   'Return a JSON object with interruption_handling, summary, location, action, optional activity_mode, appearance, emotional and visual fields, and a positive integer estimated_duration_minutes. For reject, include reject_reason.',
@@ -98,6 +106,7 @@ function structuredPlan(input: TimelineTransitionInput, window: RecentWindowSnap
     location: input.location,
     action: input.action,
     city: input.city,
+    place_name: input.placeName,
     activity_mode: input.activityMode,
     appearance: input.appearance,
     appearance_change_reason: input.appearanceChangeReason,
@@ -122,8 +131,8 @@ async function planDirective(
     systemPrompt: TRANSITION_SYSTEM_PROMPT,
     userPrompt: JSON.stringify({
       directive, anchor, persona,
-      active_instant: window.activeInstant,
-      active_macro: window.activeMacro,
+      active_instant: window.activeInstant && verifiedEpisode(window.activeInstant),
+      active_macro: window.activeMacro && verifiedEpisode(window.activeMacro),
     }),
     purpose: 'timeline-v3-transition',
     timeoutMs: deps.llmTimeoutMs,
@@ -135,6 +144,26 @@ function microTaskProgress(now: string, parent: TimelineEventV3): number {
   const elapsed = timestampMillis(now) - timestampMillis(parent.timestamp);
   const fraction = elapsed / (parent.estimated_duration_minutes * 60_000);
   return Math.min(1, Math.max(0, Number(fraction.toFixed(2))));
+}
+
+// A directive may have an explicit city as well as a planner result. Never
+// let either one overwrite a conflicting relocation, or resolve an ambiguous
+// explicit name using a city guessed by the planner.
+function transitionDestination(name?: string, patch?: PersonaPatchV1, requested?: City) {
+  let target = requested;
+  if (patch?.type === 'relocation') {
+    const normalized = normalizePersonaPatchV1(patch);
+    if (normalized?.type !== 'relocation') return { ok: false } as const;
+    const city = resolveCity(normalized);
+    if (!city || (target && city.id !== target.id)) return { ok: false } as const;
+    target = city;
+  }
+  if (name !== undefined) {
+    const city = resolveCity({ city: name, id: target?.id });
+    if (!city) return { ok: false } as const;
+    target = city;
+  }
+  return { ok: true, city: target } as const;
 }
 
 type Transition = NonNullable<TimelineTransitionOutput['transition']>;
@@ -153,6 +182,10 @@ function committedTransition(
     truncated_event_id: truncatedEventId ?? null,
     ...(event.parent_event_tag ? { parent_event_tag: event.parent_event_tag } : {}),
     requires_persona_update: Boolean(effect),
+    appearance: event.appearance,
+    ...(event.place && { place: event.place.name }),
+    ...(event.capture && { mirror: event.capture.mirror }),
+    ...(event.journey && { journey: event.journey }),
     ...(effect ? {
       persona_patch: effect.patch, persona_patch_digest: effect.patch_digest, persona_effect: effect,
     } : {}),
@@ -165,7 +198,7 @@ function transitionResult(
 ): TimelineTransitionOutput {
   const notes = [message];
   const effect = transition?.persona_effect;
-  if (effect) notes.push(`Emitted persona_effect (${effect.patch.type}) for Zhuang-Yan after_tool_call sync.`);
+  if (effect) notes.push(`Emitted persona_effect (${effect.patch.type}) for Zhuang-Yan after_tool_call sync. This confirms only the timeline write, not the separate profile update.`);
   const trace = buildTraceV3({
     operation: 'timeline_transition', outcome, llm_calls: llmCalls, notes,
     ...(outcome === 'error' ? { error_code: 'TRANSITION_FAILED' } : {}),
@@ -192,8 +225,10 @@ export async function timelineTransition(
   const reject = (message: string, outcome: 'rejected' | 'error' = 'error') =>
     transitionResult(outcome, message, llm?.callCount ?? 0, deps.traceLogPath);
 
-  const structured = input?.location !== undefined || input?.action !== undefined;
-  if (structured && (typeof input.location !== 'string' || !input.location.trim() ||
+  if (input?.operation && !OPERATIONS.includes(input.operation)) return reject('Invalid operation');
+  if (input?.operation && input.personaPatch) return reject('Travel and shopping do not change the permanent profile');
+  const structured = !!input?.operation || input?.location !== undefined || input?.action !== undefined;
+  if (!input?.operation && structured && (typeof input.location !== 'string' || !input.location.trim() ||
       typeof input.action !== 'string' || !input.action.trim())) {
     return reject('Structured transitions require both location and action');
   }
@@ -206,10 +241,14 @@ export async function timelineTransition(
   if (input.emotionTags !== undefined && !isStringList(input.emotionTags)) return reject('Invalid emotionTags');
 
   try {
+    const requested = transitionDestination(input.city, input.personaPatch);
+    if (!requested.ok) return reject('Unverified or ambiguous city. Confirm CC/area/city and timezone.', 'rejected');
     const anchor = await deps.currentTime();
     const { contract: persona, should_constrain_generation } = await deps.personaContext(!structured);
     const window = await deps.store.listRecentWindow(anchor.now);
-    const plan = planner
+    const life = input.operation ? lifeScene(input, latestScene(window), timestampMillis(anchor.now), persona) : undefined;
+    if (typeof life === 'string') return reject(life, 'rejected');
+    const plan: TransitionPlan = life ? { ...life.draft, interruption_handling: 'interrupt' } : planner
       ? await planDirective(directive, planner, deps, anchor, window, should_constrain_generation ? persona : undefined)
       : structuredPlan(input, window);
     const mode = plan?.interruption_handling;
@@ -221,21 +260,26 @@ export async function timelineTransition(
     const parent = mode === 'insert_micro_task' ? window.activeMacro : null;
     if (mode === 'insert_micro_task' && !parent) return reject('A micro-task requires an active macro event', 'rejected');
 
-    const change = input.appearance || plan.appearance_change_reason;
+    const destination = life ? transitionDestination(plan.city) : planner
+      ? transitionDestination(plan.city, plan.persona_patch, requested.city) : requested;
+    if (!destination.ok) return reject('Unverified, ambiguous or conflicting city. Confirm CC/area/city and timezone.', 'rejected');
+    const change = life || input.appearance || plan.appearance_change_reason;
     const guard = await prepareTimelineEvent({
       draft: {
-        ...plan,
+        ...plan, city: destination.city?.selector,
         appearance_transition: change ? 'change_required' : undefined,
         appearance_change_reason: plan.appearance_change_reason ?? 'explicit_transition',
       },
-      source: 'explicit_transition', anchor, persona, store: deps.store, parent,
+      source: 'explicit_transition', anchor, persona, store: deps.store, parent, window, facts: life?.facts,
+      relocation: (input.personaPatch ?? plan.persona_patch)?.type === 'relocation',
       ...(parent ? { phase: 'micro_task', progress: microTaskProgress(anchor.now, parent) } : {}),
     });
     if (!guard.ok || !guard.event) return reject('Transition blocked by guard: ' + guard.issues.join('; '), 'rejected');
 
     // Prepare optional metadata before the transaction. Only expose it after a confirmed write.
-    const effect = plan.persona_patch ? buildPersonaEffectEmission({
-      workspaceDir: deps.workspaceDir, agentId: deps.agentId, transitionEventId: guard.event.event_id, patch: plan.persona_patch,
+    const patch = input.personaPatch ?? plan.persona_patch;
+    const effect = patch ? buildPersonaEffectEmission({
+      workspaceDir: deps.workspaceDir, agentId: deps.agentId, transitionEventId: guard.event.event_id, patch,
     }) : undefined;
     const result = await deps.store.commitScene(guard.event, mode, anchor.now);
     if (!result.written || !result.event) return reject('Timeline transition was not committed');
@@ -254,13 +298,18 @@ export async function timelineTransition(
 export const timelineTransitionToolSpec = {
   name: 'timeline_transition',
   description:
-    'Commit an explicit physical state/location/activity transition (e.g. go shower, go for a walk, move cities, change job). Supply structured fields (location + action) for zero-LLM instant execution, or pass a natural-language directive.',
+    'Change your own physical state only after accepting a request. Prefer operation for shopping/travel. Departure starts a journey, never instant arrival. For other changes supply location + action, or a directive. Wait for a committed transition before requesting a photo.',
   inputSchema: {
     type: 'object',
     properties: {
+      operation: { type: 'string', enum: OPERATIONS, description: 'Use go_shopping + placeName to set out. go_home starts the trip home. travel + city starts a trip, cancel_trip cancels. At the store use try_on + item (also for changing garments), return_item, leave_shop (returns garment and goes outside), or buy only after explicit checkout.' },
+      placeName: { type: 'string', description: 'Only an explicitly requested known public place, e.g. 前滩太古里. Omit for unnamed venues.' },
+      departAt: { type: 'string', description: 'Only for a scheduled trip, ISO timestamp with offset. Omit for immediate departure.' },
+      item: { type: 'string', maxLength: 50, description: 'Garment including color for try_on or explicit purchase.' },
+      priceYuan: { type: 'number', minimum: 0, description: 'Only a known payment amount, never estimate.' },
       directive: { type: 'string', description: 'Optional natural-language directive when structured fields are not provided.' },
       location: { type: 'string', description: 'New concrete location.' },
-      city: { type: 'string', description: 'Optional city name.' },
+      city: { type: 'string', description: 'Verified real city. Use CC/area/city to disambiguate. Keep location city-free.' },
       action: { type: 'string', description: 'New concrete ongoing activity.' },
       activityMode: {
         type: 'string',
@@ -278,6 +327,21 @@ export const timelineTransitionToolSpec = {
       socialContext: { type: 'string', enum: SOCIAL_CONTEXTS },
       personaPatch: {
         type: 'object',
+        required: ['type'],
+        properties: {
+          type: { type: 'string', enum: ALLOWED_PERSONA_PATCH_TYPES },
+          city: { type: 'string' }, country: { type: 'string' }, timezone: { type: 'string' },
+          occupation_style: { type: 'string' }, base_environment: { type: 'string' },
+          default_home_style: { type: 'string' }, default_outing_style: { type: 'string' },
+          default_exercise_style: { type: 'string' }, aesthetic_bias: { type: 'string' },
+          windows: { type: 'object', additionalProperties: true },
+          ...Object.fromEntries([
+            'style_constraints_add', 'style_constraints_remove', 'common_zones_add', 'common_zones_remove',
+            'plausible_locations_add', 'long_term_habits_add', 'long_term_habits_remove', 'durable_commitments_add',
+            'important_non_temporal_facts_add', 'plausible_activities_add',
+          ].map(key => [key, { type: 'array', items: { type: 'string' } }])),
+        },
+        additionalProperties: false,
         description: 'Optional Zhuang-Yan Persona Patch (6 closed domains: relocation, career_change, durable_rhythm_change, appearance_style_shift, living_environment_change, durable_habit_change).',
       },
     },

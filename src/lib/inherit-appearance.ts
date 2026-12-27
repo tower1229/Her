@@ -68,15 +68,15 @@ export function resolveAppearance(
     Boolean(changeReason && APPEARANCE_CHANGE_TRIGGERS.has(changeReason))
     || matchesAnyPhrase(signalText, personaAppearance?.change_triggers);
 
+  // Select a default only after the change signal and the scene are known.
+  const sports = changeReason === 'exercise' || outfitMode === 'sportswear';
+  const outing = changeReason === 'formal_outing' || changeReason === 'shopping' || outfitMode === 'casual_outing';
+  const fallback = sports ? personaAppearance?.default_exercise_style
+    : outing ? personaAppearance?.default_outing_style : personaAppearance?.default_home_style;
+  const resolvedCandidate = !candidateAppearance || candidateAppearance === '日常穿着' || candidateAppearance === 'unknown'
+    ? fallback || '日常穿着' : candidateAppearance;
+
   if (transition === 'change_required' || triggeredByDriver) {
-    let resolvedCandidate = candidateAppearance;
-    if (
-      (changeReason === 'exercise' || outfitMode === 'sportswear')
-      && personaAppearance?.default_exercise_style
-      && (!resolvedCandidate || resolvedCandidate === '日常穿着' || resolvedCandidate === 'unknown')
-    ) {
-      resolvedCandidate = personaAppearance.default_exercise_style;
-    }
     return {
       appearance: resolvedCandidate,
       overridden: true,
@@ -106,7 +106,7 @@ export function resolveAppearance(
   }
 
   return {
-    appearance: candidateAppearance,
+    appearance: resolvedCandidate,
     overridden: true,
     changeExpected: false,
     reason: 'no prior same-day appearance found; kept candidate appearance',

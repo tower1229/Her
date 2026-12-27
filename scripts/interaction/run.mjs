@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { verifyPhotoGateway } from './photo-gateway.mjs';
 import { runGatewayE2e } from '../gateway-probe.mjs';
 import { npmCliPath, repoRoot } from '../plugin-package.mjs';
 import { hostConfig, PERSONA, TIMELINE, MAIN, MARK } from './host.mjs';
@@ -14,6 +15,7 @@ const { values } = parseArgs({ options: {
   persona: { type: 'string' }, timeline: { type: 'string' }, fixture: { type: 'string' },
   'old-persona': { type: 'string' }, 'old-timeline': { type: 'string' },
   samples: { type: 'string' }, gateway: { type: 'boolean' },
+  selfie: { type: 'string' },
 } });
 const hostRoot = path.resolve(process.env.OPENCLAW_PACKAGE_ROOT || path.join(repoRoot, 'node_modules/openclaw'));
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -24,10 +26,10 @@ const fixture = fs.realpathSync(values.fixture);
 assert.equal(Boolean(values['old-persona']), Boolean(values['old-timeline']), 'Provide both rollback packages');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'interaction-v1-'));
 
-function install(name, persona, timeline) {
+function install(name, persona, timeline, selfie) {
   const cwd = path.join(root, name);
   fs.mkdirSync(cwd);
-  const packages = [persona, timeline].map(file => fs.realpathSync(file));
+  const packages = [persona, timeline, ...(selfie ? [selfie] : [])].map(file => fs.realpathSync(file));
   for (const file of packages) assert.ok(file.endsWith('.tgz') && fs.statSync(file).isFile());
   fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ name, private: true }));
   const child = spawnSync(process.execPath, [
@@ -37,7 +39,7 @@ function install(name, persona, timeline) {
   assert.equal(child.status, 0, child.stderr || child.error?.message);
   const folder = pkg => path.join(cwd, 'node_modules', pkg);
   const paths = { [PERSONA]: folder('persona-skill'), [TIMELINE]: folder(TIMELINE) };
-  const versions = Object.values(paths).map(p => json(path.join(p, 'package.json')).version);
+  const versions = [...Object.values(paths), ...(selfie ? [folder('stella-selfie')] : [])].map(p => json(path.join(p, 'package.json')).version);
   console.log(JSON.stringify({ name, versions, hashes: packages.map(p => digest(fs.readFileSync(p))) }));
   return paths;
 }
@@ -121,7 +123,7 @@ async function verifyGateway(settings, deviceIdentity, pathMode) {
         if (!count) return;
         const current = (finalRequest ? systemText : turnUserText).split(MARK)[1];
         const rules = current.split('[/PERSONA_INTERACTION_V1]')[0].split('\n').filter(line => line.startsWith('- '));
-        assert.equal(rules.length, 5, 'Missing initialized actions');
+        assert.equal(rules.length, 2, 'Missing initialized actions');
         return rules;
       };
       if (disabled) {
@@ -131,13 +133,15 @@ async function verifyGateway(settings, deviceIdentity, pathMode) {
       const user = path.join(both.agents.entries.main.workspace, 'USER.md');
       const initial = fs.readFileSync(user, 'utf8');
       const original = await check(MAIN, 1);
-      assert.match(original[2], /one gentle, specific invitation/);
+      assert.match(original[0], /one gentle, specific invitation/);
       const updated = initial.replace('closeness_preference: proactive', 'closeness_preference: reserved');
       fs.writeFileSync(user, updated);
       const next = await check(MAIN, 1);
-      assert.match(next[2], /give space/);
-      assert.doesNotMatch(next[2], /one gentle, specific invitation/);
-      assert.deepEqual(next.filter((_, i) => i !== 2), original.filter((_, i) => i !== 2));
+      assert.match(next[0], /give space/);
+      assert.match(next[1], /first acknowledge/);
+      assert.doesNotMatch(next.join(' '), /show care indirectly|plainly|concrete way to do it/i);
+      assert.doesNotMatch(next[0], /one gentle, specific invitation/);
+      assert.deepEqual(next.filter((_, i) => i !== 0), original.filter((_, i) => i !== 0));
       assert.equal(fs.readFileSync(user, 'utf8'), updated);
       fs.writeFileSync(user, '- Support reception mode:\n  - version: 2\n  - closeness_preference: proactive\n');
       await check(MAIN, 0);
@@ -153,10 +157,11 @@ async function verifyGateway(settings, deviceIdentity, pathMode) {
 async function run(mode, paths) {
   const dir = path.join(root, mode);
   fs.mkdirSync(dir);
-  const gateway = Boolean(values.gateway && ['persona', 'both', 'reversed'].includes(mode));
+  const gateway = Boolean(values.gateway && ['persona', 'both', 'reversed', 'selfie'].includes(mode));
   const installed = gateway ? installForChat(dir, paths) : undefined;
   const device = ephemeralDevice();
   const settings = { dir, mode, paths: installed?.paths ?? paths, fixture, hostRoot,
+    ...(mode === 'selfie' ? { selfie: path.join(root, 'candidate', 'node_modules', 'stella-selfie') } : {}),
     deviceId: mode === 'oldPersona' ? undefined : device.deviceId };
   const input = path.join(dir, 'settings.json');
   fs.writeFileSync(input, JSON.stringify(settings));
@@ -171,23 +176,33 @@ async function run(mode, paths) {
   probe();
   const result = json(path.join(dir, 'result.json'));
   if (result.prompts) probe('--restart');
-  const chatModes = !gateway ? [] : mode === 'both' ? ['request', 'default', 'disabled'] : ['default'];
+  if (gateway && mode === 'selfie') {
+    for (const variant of ['linked', 'reversed', 'duo', 'standalone', 'journey', 'jump']) {
+      await verifyPhotoGateway({ ...settings, entry: installed.entry }, device, variant);
+    }
+  }
+  const chatModes = !gateway ? [] : mode === 'selfie' ? [] : mode === 'both' ? ['request', 'default', 'disabled'] : ['default'];
   for (const chatMode of chatModes) await verifyGateway({ ...settings, entry: installed.entry }, device, chatMode);
-  console.log(JSON.stringify({ passed: mode, requested: Object.keys(paths), registered: result.registered, gateway, chatModes }));
+  console.log(JSON.stringify({ passed: mode, requested: Object.keys(paths), registered: result.registered,
+    gateway, chatModes, selfie: result.selfie }));
   return result;
 }
 
 try {
   console.log(JSON.stringify({ host, node: process.version }));
-  const current = install('candidate', values.persona, values.timeline);
+  const current = install('candidate', values.persona, values.timeline, values.selfie);
   const p = { [PERSONA]: current[PERSONA] };
   const h = { [TIMELINE]: current[TIMELINE] };
+  await run('skip', p);
+  await run('partial', p);
   const persona = await run('persona', p);
   const timeline = await run('timeline', h);
+  await run('writeFailure', current);
   const both = await run('both', current);
   const reversed = await run('reversed', { ...h, ...p });
   assert.deepEqual(both.prompts, reversed.prompts);
   assert.deepEqual(both.scene, reversed.scene);
+  if (values.selfie) await run('selfie', current);
   if (values['old-persona']) {
     const old = install('baseline', values['old-persona'], values['old-timeline']);
     await run('oldHer', { ...p, [TIMELINE]: old[TIMELINE] });

@@ -69,12 +69,12 @@ export async function openHost({ hostRoot, dir, paths, deviceId }, disabled = fa
     const result = await (item.command ?? item).handler({ ...ctx, args, commandBody: '/' + name + ' ' + args });
     return result.text;
   }
-  async function tool(name, params) {
+  async function tool(name, params, expectedOk = true) {
     const t = tools.find(item => item.name === name);
     assert.ok(t, 'Missing ' + name);
     const raw = await t.execute(crypto.randomUUID(), params);
     const result = raw.details ?? JSON.parse(raw.content[0].text);
-    assert.equal(result.ok, true, name + ' failed: ' + JSON.stringify(result.error));
+    assert.equal(result.ok, expectedOk, name + ' unexpected status: ' + JSON.stringify(result.error ?? result.notes));
     return { raw, result };
   }
   async function prompt(text, extra = {}) {
@@ -103,6 +103,7 @@ export async function openHost({ hostRoot, dir, paths, deviceId }, disabled = fa
 // Use only canonical, machine-produced output here. Tolerant parsing is covered by C01–C08.
 export function readProducedFields(text) {
   const blocks = text.split('- Support reception mode:\n');
+  if (blocks.length === 1) return {};
   assert.equal(blocks.length, 2);
   const fields = {};
   for (const line of blocks[1].split('\n')) {
@@ -114,40 +115,71 @@ export function readProducedFields(text) {
   return fields;
 }
 
-export async function initialize(host, draft) {
+export async function initialize(host, draft, legacyDraft, choices, city = 'CN/上海') {
   const { command, tool, prompt, hook, file } = host;
-  await command('persona', 'init --city CN/成都');
+  await command('persona', legacyDraft ? 'init' : 'init --city ' + city);
   const during = (await prompt('好的'))[PERSONA];
   assert.ok(during && !during.includes(MARK));
   const interview = async (action, fields = {}) => {
     const { result } = await tool('persona_interview_advance', { action, ...fields });
     return result.state;
   };
-  await interview('set_human_mbti', { human_mbti: 'INTJ' });
-  await interview('set_gender', { gender: 'Female' });
-  await interview('set_name', { persona_name: 'Iris' });
-  await interview('set_age', { persona_age: 27 });
-  const answers = readProducedFields(draft.projections['USER.md']);
-  assert.equal(Object.keys(answers).length, 5);
-  for (const [support_field, support_value] of Object.entries(answers)) {
-    await interview('set_support_mode_field', { support_field, support_value });
+  const answers = readProducedFields((legacyDraft ?? draft).projections['USER.md']);
+  let state;
+  if (legacyDraft) {
+    await interview('set_human_mbti', { human_mbti: 'INTJ' });
+    await interview('set_gender', { gender: 'Female' });
+    await interview('set_name', { persona_name: 'Iris' });
+    await interview('set_age', { persona_age: 27 });
+    for (const [support_field, support_value] of Object.entries(answers)) {
+      await interview('set_support_mode_field', { support_field, support_value });
+    }
+    state = await interview('set_user_facts', {
+      user_facts: { name: 'Lin', call_them: 'Lin', pronouns: 'he/him', timezone: 'Asia/Shanghai' },
+    });
+  } else {
+    const [first, follow] = choices;
+    const select = (question, choice) => interview('choose', { question, choice });
+    if ((await interview('status')).step === 0) await select('overwrite', 'A');
+    await select('type', 'INTJ');
+    await select('partner', 'A');
+    await select('gender', 'B');
+    await select('name', 'Iris');
+    await select('age_group', '27');
+    await select('first_need_when_distressed', first);
+    if (follow) await select(({ A: 'closeness_preference', B: 'pacing', C: 'expressiveness' })[first], follow);
+    await select('address', 'B');
+    state = await select('preview', 'A');
+    assert.deepEqual(state.support_reception_mode, answers);
+    assert.ok(Object.keys(answers).length <= 2);
   }
-  const { sample, step } = await interview('set_user_facts', {
-    user_facts: { name: 'Lin', call_them: 'Lin', pronouns: 'he/him', timezone: 'Asia/Shanghai' },
-  });
+  const { step, sample } = state;
   assert.equal(step, 8);
-  const params = JSON.parse(JSON.stringify(draft), (_, value) => typeof value !== 'string' ? value :
+  if (!legacyDraft) assert.ok(sample, 'Current persona must lock an interview sample');
+  const params = JSON.parse(JSON.stringify(sample ? draft : legacyDraft), (_, value) => typeof value !== 'string' ? value :
     value.replace(/\{\{([\w.]+)\}\}/g, (_, key) => {
-      const item = key.split('.').reduce((obj, k) => Object.hasOwn(obj, k) ? obj[k] : undefined, sample);
+      const item = key.split('.').reduce((obj, k) => obj != null && Object.hasOwn(obj, k) ? obj[k] : undefined, sample);
       assert.equal(typeof item, 'string', 'Missing sample slot ' + key);
-      return item;
+      return key === 'home_area' && sample.country_code !== 'CN' ? sample.country_code + '/' + item : item;
     }));
   const toolName = 'persona_commit_initialization';
   const blocked = await hook(PERSONA, 'before_tool_call', { toolName, params: { preferences: answers } });
-  assert.equal(blocked.block, true);
+  // The original v2 hook required approval for every commit. The current
+  // hook blocks malformed input before issuing a one-time approval.
+  const preSampling = legacyDraft && !sample;
+  if (preSampling) assert.equal(blocked.requireApproval?.severity, 'critical');
+  else assert.equal(blocked.block, true);
+  if (!legacyDraft) {
+    const denied = await hook(PERSONA, 'before_tool_call', { toolName, params });
+    assert.equal(denied.requireApproval?.severity, 'critical', denied.blockReason);
+    await denied.requireApproval.onResolution('deny');
+    assert.ok(!fs.existsSync(file('persona/PERSONA_PROFILE.md')));
+  }
   const approval = await hook(PERSONA, 'before_tool_call', { toolName, params });
   assert.equal(approval.requireApproval?.severity, 'critical', approval.blockReason);
-  await approval.requireApproval.onResolution('allow-once');
+  assert.deepEqual(approval.requireApproval.allowedDecisions, ['allow-once', 'deny']);
+  if (preSampling) assert.equal(approval.requireApproval.onResolution, undefined);
+  else await approval.requireApproval.onResolution('allow-once');
   const { result, raw } = await tool(toolName, params);
   assert.equal(result.revision, 1);
   assert.equal(result.lifecycle_event.action, 'initialized');

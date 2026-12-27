@@ -1,5 +1,6 @@
 import { extractMessageText, messageRole } from '../core/conversation_context';
 import { prepareTimelineEvent, type SceneDraft } from '../core/event_candidate';
+import { verifiedEpisode } from '../core/scene_city';
 import type { TimelineEventV3 } from '../lib/types';
 import { TIMELINE_TOOL_NAMES } from '../plugin_metadata';
 import type { TimelineEventStore } from '../storage/timeline_event_store';
@@ -38,7 +39,8 @@ const EXTRACTOR_SYSTEM_PROMPT = [
   'You are the background Timeline v3 lived-fact extractor.',
   'Given the latest user_message, assistant_reply, and existing_recent_events, decide whether assistant_reply newly stated a concrete lived scene/activity (location + action) not already covered in existing_recent_events.',
   'Ignore pure opinions, general habits, meta talk, or hypotheticals.',
-  'When has_new_event is true, extract rich visual details (appearance, lighting_hint, framing_hint, location_props, environment_mood, social_context) if grounded in the reply so downstream selfie generation stays 100% consistent.',
+  'A photo, caption, imagined setting or camera change alone is not a lived event. Keep the immediate setting in location and a grounded city only in city. Omit unknown cities.',
+  'When has_new_event is true, extract grounded visual details (appearance, lighting_hint, framing_hint, location_props, environment_mood, social_context).',
   'Output strict JSON only:',
   '{"has_new_event":boolean,"event":{"location":"string","city":"optional","action":"string","activity_mode":"leisure","appearance":"string","appearance_transition":"inherit|change_required|change_allowed","appearance_change_reason":"optional","emotion_primary":"string","emotion_secondary":"optional","environment_mood":"optional","social_context":"alone|with_friends|in_conversation|public","location_props":["string"],"lighting_hint":"optional","framing_hint":"optional","estimated_duration_minutes":45}}',
 ].join('\n');
@@ -47,7 +49,9 @@ const BACKGROUND_EXTRACTION_MAX_TIMEOUT_MS = 22_000;
 const BACKGROUND_EXTRACTION_MAX_TEXT_CHARS = 1_200;
 export const PERSONA_TURN_TOOLS = ['persona_interview_advance', ...PERSONA_LIFECYCLE_TOOL_NAMES] as const;
 const personaTools = new Set<string>(PERSONA_TURN_TOOLS);
-const TIMELINE_TOOL_NAME_SET = new Set<string>(TIMELINE_TOOL_NAMES);
+const imageTools = new Set(['image_generate', 'stella_selfie']);
+const TIMELINE_TOOL_NAME_SET = new Set<string>(TIMELINE_TOOL_NAMES.filter(name => !imageTools.has(name)));
+export const SKIP_EXTRACTION_TOOLS = [...PERSONA_TURN_TOOLS, ...TIMELINE_TOOL_NAME_SET, ...imageTools] as const;
 
 function truncateForExtraction(text: string): string {
   if (text.length <= BACKGROUND_EXTRACTION_MAX_TEXT_CHARS) return text;
@@ -100,6 +104,7 @@ function currentTurn(messages: readonly unknown[]) {
     userText: extractMessageText(messages[userIndex]),
     assistantText: extractMessageText(replies.findLast(message => messageRole(message) === 'assistant')),
     usedTimelineTool: replies.some(msg => mentionsTool(msg, TIMELINE_TOOL_NAME_SET)),
+    usedImageTool: replies.some(msg => mentionsTool(msg, imageTools)),
     personaTurn: replies.some(msg => mentionsTool(msg, personaTools)),
   };
 }
@@ -108,7 +113,7 @@ export async function runBackgroundExtraction(
   input: BackgroundExtractInput,
   deps: BackgroundExtractDeps,
 ): Promise<BackgroundExtractResult> {
-  const { userText, assistantText, usedTimelineTool, personaTurn } = currentTurn(input.messages);
+  const { userText, assistantText, usedTimelineTool, usedImageTool, personaTurn } = currentTurn(input.messages);
   if (personaTurn) return { extracted: false, written: false, reason: 'persona_interview' };
 
   if (!assistantText) {
@@ -120,7 +125,11 @@ export async function runBackgroundExtraction(
   if (usedTimelineTool) {
     return { extracted: false, written: false, reason: 'timeline_tool_already_used' };
   }
+  if (usedImageTool) return { extracted: false, written: false, reason: 'image_turn' };
 
+  if (/^(?:我(?:正在|在|刚到|去)|假如|假设|要不要|周末要不要|想象|如果).*(?:逛|出发|商场|购物|旅行|去|店|街|公园)/.test(userText.trim())) {
+    return { extracted: false, written: false, reason: 'user_or_hypothetical' };
+  }
   const { now, timezone } = await deps.currentTime();
   const recentWindow = await deps.store.listRecentWindow(now, deps.lookbackHours ?? 72);
   const effectiveTimeoutMs = Math.min(deps.llmTimeoutMs ?? BACKGROUND_EXTRACTION_MAX_TIMEOUT_MS, BACKGROUND_EXTRACTION_MAX_TIMEOUT_MS);
@@ -132,7 +141,7 @@ export async function runBackgroundExtraction(
       anchor: { now, timezone },
       user_message: truncateForExtraction(userText),
       assistant_reply: truncateForExtraction(assistantText),
-      existing_recent_events: recentWindow.recentEvents.slice(-6).map((e) => ({
+      existing_recent_events: recentWindow.recentEvents.slice(-6).map(verifiedEpisode).map((e) => ({
         timestamp: e.timestamp,
         location: e.location,
         action: e.action,
@@ -163,7 +172,7 @@ export async function runBackgroundExtraction(
   const { contract: persona } = await deps.personaContext();
   const guard = await prepareTimelineEvent({
     draft, timestamp: draft.timestamp, source: 'async_agent_end',
-    anchor: { now, timezone }, persona, store: deps.store,
+    anchor: { now, timezone }, persona, store: deps.store, window: recentWindow,
   });
   if (!guard.ok || !guard.event) {
     const reason = guard.issues.includes('missing_required_fields')

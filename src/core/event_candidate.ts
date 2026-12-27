@@ -1,11 +1,15 @@
 import { randomUUID } from 'node:crypto';
+import { resolveCity } from '../geography';
+import { cityRedactions, eventCity, verifiedEpisode } from './scene_city';
 import { computeFingerprint } from '../lib/fingerprint';
 import { formatTimestampInTimeZone } from '../lib/time-utils';
 import { timestampMillis } from '../lib/timeline-time';
 import { isActivityMode, type AppearanceTransition } from '../lib/timeline_semantics';
 import { SOCIAL_CONTEXTS, type TimelineEventSource, type TimelineEventV3 } from '../lib/types';
 import type { PersonaContractV1 } from '../persona/persona_contract';
-import type { TimelineEventStore } from '../storage/timeline_event_store';
+import { captureAt, latestScene, verifiedPlace } from './life_scene';
+import type { SceneFacts } from '../lib/types';
+import type { RecentWindowSnapshot, TimelineEventStore } from '../storage/timeline_event_store';
 import { defaultDurationForActivityMode } from './consumption_view';
 import { validateAndNormalizeEvent, type EventGuardResult } from './event_guard';
 
@@ -13,7 +17,7 @@ export type SceneDraft = Partial<Pick<TimelineEventV3,
   'location' | 'city' | 'action' | 'activity_mode' | 'appearance' | 'appearance_change_reason' |
   'emotion_primary' | 'emotion_secondary' | 'environment_mood' | 'social_context' | 'location_props' |
   'lighting_hint' | 'framing_hint' | 'estimated_duration_minutes'
->> & { appearance_transition?: AppearanceTransition };
+>> & { appearance_transition?: AppearanceTransition; place_name?: string };
 
 export interface TimelineAnchor {
   now: string;
@@ -26,6 +30,9 @@ interface EventInput {
   anchor: TimelineAnchor;
   persona: PersonaContractV1;
   store: Pick<TimelineEventStore, 'listDayEvents'>;
+  window?: RecentWindowSnapshot;
+  facts?: SceneFacts;
+  relocation?: boolean;
   timestamp?: string;
   confidence?: number;
   internalMonologue?: string;
@@ -68,15 +75,15 @@ function invalidField({ draft, confidence, progress, phase, internalMonologue }:
   return undefined;
 }
 
-// Resolve the instant once, then use the request timezone for the event's
-// calendar day and rhythm checks, including when the model supplied UTC.
-function eventTimestamp(value: string | undefined, anchor: TimelineAnchor): string | undefined {
+// Interpret wall-clock input in the anchor zone, then preserve the instant
+// while computing the destination's date and rhythm.
+function eventTimestamp(value: string | undefined, anchor: TimelineAnchor, timezone: string): string | undefined {
   const timestamp = value === undefined ? anchor.now : value;
   if (typeof timestamp !== 'string') return;
   const ms = timestampMillis(timestamp, anchor.timezone);
   if (!Number.isFinite(ms)) return;
-  const local = formatTimestampInTimeZone(new Date(ms), anchor.timezone);
-  return local.timezone === anchor.timezone ? local.now : undefined;
+  const local = formatTimestampInTimeZone(new Date(ms), timezone);
+  return local.timezone === timezone ? local.now : undefined;
 }
 
 export async function prepareTimelineEvent(input: EventInput): Promise<EventGuardResult> {
@@ -87,12 +94,21 @@ export async function prepareTimelineEvent(input: EventInput): Promise<EventGuar
   }
   const issue = invalidField(input);
   if (issue) return { ok: false, issues: [issue] };
-  const timestamp = eventTimestamp(input.timestamp, anchor);
+  const previous = input.window && latestScene(input.window);
+  const sameMoment = !input.timestamp && !input.facts?.journey;
+  const city = draft.city === undefined ? eventCity(parent ?? (sameMoment ? previous : undefined)) : resolveCity({ city: draft.city });
+  if (draft.city !== undefined && !city && (source === 'explicit_transition' || cityRedactions(draft))) {
+    return { ok: false, issues: ['unverified_or_ambiguous_city'] };
+  }
+  const timezone = city?.timezone ?? anchor.timezone;
+  const timestamp = eventTimestamp(input.timestamp, anchor, timezone);
   if (!timestamp) return { ok: false, issues: ['invalid_timestamp'] };
-  const location = draft.location.trim();
-  const action = draft.action.trim();
+  const placeName = typeof draft.place_name === 'string' ? draft.place_name.trim() : '';
+  const place = placeName && verifiedPlace(placeName, city);
+  if (placeName && !place && source === 'explicit_transition') return { ok: false, issues: ['confirm_place_and_city'] };
+  const location = placeName && !place ? '商场女装店内' : draft.location.trim();
+  const action = placeName && !place ? '逛店' : draft.action.trim();
   const activity = draft.activity_mode ?? 'unknown';
-  const city = draft.city?.trim() || persona.identity.home_city;
   const extra: Partial<Pick<TimelineEventV3, typeof optionalText[number]>> = {};
   for (const key of optionalText) {
     const text = draft[key]?.trim();
@@ -103,16 +119,19 @@ export async function prepareTimelineEvent(input: EventInput): Promise<EventGuar
     event_id: defaults[source].prefix + randomUUID(),
     timestamp,
     local_date: timestamp.slice(0, 10),
-    timezone: anchor.timezone,
+    timezone,
     location, action,
-    ...(city ? { city } : {}),
+    capture: captureAt(location),
+    ...(place && { place }),
+    ...input.facts,
+    ...(city ? { city: city.city, city_id: city.id } : {}),
     activity_mode: activity,
-    appearance: draft.appearance?.trim() || persona.appearance.default_home_style || '日常穿着',
+    appearance: draft.appearance?.trim() || '日常穿着',
     emotion_primary: draft.emotion_primary?.trim() || '平静',
     ...extra,
     ...(input.internalMonologue ? { internal_monologue: input.internalMonologue.trim() } : {}),
     ...(draft.social_context ? { social_context: draft.social_context } : {}),
-    ...(draft.location_props?.length ? { location_props: draft.location_props.map(prop => prop.trim()) } : {}),
+    ...(draft.location_props?.length && !(placeName && !place) ? { location_props: draft.location_props.map(prop => prop.trim()) } : {}),
     estimated_duration_minutes: draft.estimated_duration_minutes === undefined
       ? defaultDurationForActivityMode(activity) : draft.estimated_duration_minutes,
     status: 'active',
@@ -124,12 +143,13 @@ export async function prepareTimelineEvent(input: EventInput): Promise<EventGuar
     fingerprint: computeFingerprint({ timestamp, location, action }),
   };
   return validateAndNormalizeEvent({
-    candidate, nowIso: anchor.now, persona, parentEvent: parent,
-    dayEvents: await input.store.listDayEvents(candidate.local_date, timestamp),
-    appearanceLogic: draft.appearance_transition ? {
-      transition: draft.appearance_transition,
-      changeReason: draft.appearance_change_reason || 'unspecified',
-      outfitMode: 'unknown',
-    } : undefined,
+    candidate, previous, relocation: input.relocation, nowIso: anchor.now, persona, parentEvent: parent,
+    dayEvents: (await input.store.listDayEvents(candidate.local_date, timestamp)).map(verifiedEpisode),
+    appearanceLogic: {
+      transition: draft.appearance_transition ?? 'unknown',
+      changeReason: draft.appearance_change_reason || '',
+      outfitMode: activity === 'exercise' ? 'sportswear'
+        : ['commute', 'shopping', 'errands'].includes(activity) ? 'casual_outing' : 'unknown',
+    },
   });
 }

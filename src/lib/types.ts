@@ -5,7 +5,38 @@ export type TimelineEventSource = 'explicit_transition' | 'async_agent_end' | 'r
 export const SOCIAL_CONTEXTS = ['alone', 'with_friends', 'in_conversation', 'public', 'unknown'] as const;
 export type TimelineSocialContext = typeof SOCIAL_CONTEXTS[number];
 
-export interface TimelineEventV3 {
+export interface PublicPlace {
+  id: string;
+  name: string;
+  city_id: string;
+  category: 'shopping_mall';
+}
+
+export interface CaptureConditions {
+  mirror: 'available' | 'unavailable' | 'unknown';
+  view: 'interior' | 'outdoor' | 'unknown';
+}
+
+export interface Journey {
+  origin: string;
+  destination: string;
+  purpose: 'shopping' | 'home' | 'travel';
+  transport: 'local' | 'air_rail';
+  depart_at: string;
+  arrive_at: string;
+  place_id?: string;
+  phase: 'scheduled' | 'transit' | 'arrived' | 'cancelled';
+}
+
+export interface SceneFacts {
+  place?: PublicPlace;
+  capture?: CaptureConditions;
+  fitting?: { item: string; original: string };
+  purchase?: { item: string; price_yuan?: number };
+  journey?: Journey;
+}
+
+export interface TimelineEventV3 extends SceneFacts {
   schema_version: '3.0';
   event_id: string;
   timestamp: string;
@@ -13,6 +44,7 @@ export interface TimelineEventV3 {
   timezone: string;
   location: string;
   city?: string;
+  city_id?: string;
   action: string;
   activity_mode: ActivityMode;
   appearance: string;
@@ -50,7 +82,7 @@ export interface TimelineConsumptionFact {
   };
 }
 
-export interface TimelineConsumptionScene {
+export interface TimelineConsumptionScene extends Pick<SceneFacts, 'place' | 'capture'> {
   location: string;
   activity: string;
   emotion_primary: string;
@@ -59,6 +91,8 @@ export interface TimelineConsumptionScene {
   time_of_day: string;
   summary: string;
   city?: string;
+  city_id?: string;
+  city_selector?: string;
   calendar_date?: string;
   local_timestamp?: string;
   timezone?: string;

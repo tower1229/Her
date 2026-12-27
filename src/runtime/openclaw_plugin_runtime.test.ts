@@ -372,6 +372,10 @@ describe('openclaw_plugin_runtime v3 (TC-07.5 / TC-12.1)', () => {
       const reply = { role: 'assistant', content: '好，继续。' };
       await mock.hook('after_tool_call')({ toolName: 'persona_interview_advance', runId: 'one' }, ctx);
       await end({ runId: 'one', success: true, messages: [reply] }, ctx);
+      for (const toolName of ['image_generate', 'timeline_resolve', 'timeline_transition']) {
+        await mock.hook('after_tool_call')({ toolName, runId: toolName }, ctx);
+        await end({ runId: toolName, success: true, messages: [reply] }, ctx);
+      }
       const nested = { role: 'custom', customType: 'openclaw.nested-tool.v1', details: { toolName: 'persona_rebuild_managed_profile' } };
       await end({ success: true, messages: [nested, reply] }, ctx);
       await end({ success: true, messages: [{ role: 'toolResult', toolName: 'persona_commit_initialization' }, reply] }, ctx);

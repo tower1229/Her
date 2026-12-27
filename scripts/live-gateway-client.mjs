@@ -21,7 +21,7 @@ const client = new GatewayClient({
   onEvent: ({ event, payload }) => {
     if (event === 'chat' && ['final', 'aborted', 'error'].includes(payload?.state)) {
       const { runId, state, sessionKey } = payload;
-      chats.set(runId, { runId, state, sessionKey });
+      if (payload.message || !chats.has(runId)) chats.set(runId, { runId, state, sessionKey, message: payload.message });
     }
   },
   onConnectError: () => process.send({ error: 'Gateway connection failed' }),
@@ -29,8 +29,13 @@ const client = new GatewayClient({
 client.start();
 
 // The parent sends one turn at a time. A terminal event may race the RPC response.
-process.on('message', async ({ sessionKey, message, admissionMs, terminalMs }) => {
+process.on('message', async ({ sessionKey, message, admissionMs, terminalMs, history }) => {
   try {
+    if (history) {
+      const result = await client.request('chat.history', { sessionKey, limit: 100 });
+      process.send({ messages: result.messages });
+      return;
+    }
     const admission = await client.request('chat.send', {
       sessionKey, message, idempotencyKey: randomUUID(),
     }, { timeoutMs: admissionMs });
@@ -38,6 +43,11 @@ process.on('message', async ({ sessionKey, message, admissionMs, terminalMs }) =
     if (!id) return process.send({ error: 'Missing chat admission ID' });
     const deadline = Date.now() + terminalMs;
     while (!chats.has(id) && Date.now() < deadline) await pause(100);
+    // WebChat can emit an empty final before its managed-media final.
+    // Let delivery finish before the next turn starts.
+    const deliveryDeadline = Math.min(deadline, Date.now() + 10_000);
+    while (!chats.get(id)?.message && Date.now() < deliveryDeadline) await pause(100);
+    if (chats.has(id)) await pause(1400);
     process.send(chats.get(id) ?? { error: 'No terminal event for admitted chat' });
     chats.delete(id);
   } catch {

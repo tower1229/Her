@@ -1,3 +1,5 @@
+import { pendingJourney } from './life_scene';
+import { eventCity } from './scene_city';
 import { TimelineEventV3 } from '../lib/types';
 import { isActivityMode, AppearanceLogic } from '../lib/timeline_semantics';
 import { resolveAppearance } from '../lib/inherit-appearance';
@@ -13,6 +15,8 @@ export interface EventGuardInput {
   persona?: PersonaContractV1;
   appearanceLogic?: AppearanceLogic;
   allowFuture?: boolean;
+  previous?: TimelineEventV3;
+  relocation?: boolean;
 }
 
 export interface EventGuardResult {
@@ -58,6 +62,14 @@ export function validateAndNormalizeEvent(input: EventGuardInput): EventGuardRes
     issues.push('invalid_duration');
   }
   if (issues.length) return { ok: false, issues };
+
+  const previous = input.previous;
+  const previousCity = eventCity(previous);
+  const nextCity = eventCity(candidate);
+  if (previous && !candidate.journey && !input.relocation && eventMs >= timestampMillis(previous.timestamp)) {
+    if (pendingJourney(previous)) issues.push('journey_in_progress');
+    else if (previousCity && nextCity && previousCity.id !== nextCity.id) issues.push('confirmed_itinerary_required');
+  }
 
   // Anti-recursion guard: never refine an event that is itself a refined child phase.
   if (candidate.parent_event_tag && parentEvent?.parent_event_tag) {

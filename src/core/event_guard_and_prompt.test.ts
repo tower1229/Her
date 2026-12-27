@@ -101,7 +101,7 @@ describe('event_guard, prompt_context, and conversation_context (TC-01 / TC-05 /
     const persona = emptyPersonaContract();
     persona.identity.home_city = '深圳';
     persona.identity.home_country = '中国';
-    persona.identity.home_timezone = 'Asia/Tokyo';
+    persona.identity.home_timezone = 'Asia/Shanghai';
     persona.identity.base_environment = '采光极佳的个人温馨公寓';
     persona.identity.common_zones = ['创意工作间', '商业街区'];
     persona.memory.long_term_habits = ['饭后泡一壶乌龙茶'];

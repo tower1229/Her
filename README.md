@@ -8,6 +8,10 @@
 
 To answer, an agent needs to know when the walk started, how long it was meant to last and whether anything changed. Her keeps a timeline across conversations. The agent can pick up a scene where it left off and keep those details in the background when you ask for help with code.
 
+With Zhuang-Yan and Stella-Selfie, Her checks [city identity and timezone](assets/cities.md) and supplies an event's outfit, light and macro phase. Photos can reuse current and historical scenes through read-only lookups. Missing travel locations stay unknown. See the [integration contract](docs/tri-component-contract-v2.md).
+
+[Enable the native camera](docs/install.md#启用原生自拍) for a private photo in the current chat. Go shopping, wait for arrival, try on a coat and take a mirror selfie. After leaving the shop, a front-camera shot follows the new scene. Recalling the fitting leaves the current location unchanged.
+
 ## Try a conversation
 
 | Say this | What to look for |

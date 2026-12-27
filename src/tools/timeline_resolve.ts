@@ -7,7 +7,7 @@ import { measureLlmCalls, type LlmJsonClient } from '../runtime/llm_json_client'
 import type { RecentWindowSnapshot, TimelineEventStore } from '../storage/timeline_event_store';
 import {
   collectCandidates, describeCandidate, isCurrentStateQuery, RESOLVE_SYSTEM_PROMPT,
-  searchHistoricalCandidates, type LlmResolveDecision,
+  rankHistory, searchHistoricalCandidates, type LlmResolveDecision,
 } from './timeline_resolution_policy';
 import { invalidResolution, resolutionOutput, type Resolution, type ResolutionOutputOptions, type TimelineResolveOutput } from './timeline_resolution_output';
 
@@ -33,6 +33,7 @@ export interface TimelineResolveDependencies {
   lookbackHours?: number;
   traceLogPath?: string;
   llmTimeoutMs?: number;
+  photoHistory?: boolean;
 }
 
 interface ModelContext {
@@ -78,7 +79,7 @@ async function applyDecision(
   const parent = candidates.find(candidate => candidate.event_id === draft.parent_event_tag);
   if (draft.parent_event_tag !== undefined && (!parent || parent.event_id !== window.activeMacro?.event_id)) return empty;
   const guard = await prepareTimelineEvent({
-    draft, store, anchor, persona, source: 'resolve_generated',
+    draft, store, anchor, persona, window, source: 'resolve_generated',
     timestamp: draft.timestamp, confidence: draft.confidence, internalMonologue: draft.internal_monologue,
     parent, phase: draft.parent_event_phase, progress: draft.parent_event_progress,
   });
@@ -123,11 +124,25 @@ export async function timelineResolve(
   try {
     anchor = await deps.currentTime();
     const window = await deps.store.listRecentWindow(anchor.now, deps.lookbackHours ?? 72, 7, deps.macroThresholdMinutes);
+    if (mode === 'read_only' && deps.photoHistory) {
+      const fitting = /试穿|试衣|试了|try(?:ing)? on|tried on/i.test(query);
+      // For a specific garment a match on the verb alone is not evidence.
+      const item = /^(?:试穿(?:过|了)?的?|(?:try(?:ing)?|tried) on )(.+)$/i.exec(query)?.[1];
+      const details = item?.toLowerCase().split(/[色的\s]+/).filter(Boolean) ?? [];
+      const [first, second] = await rankHistory(deps.store, query, 2, anchor.now, event =>
+        (!fitting || Boolean(event.fitting)) && details.every(word => event.fitting?.item.toLowerCase().includes(word)) &&
+          !window.activeEvents.some(active => active.event_id === event.event_id));
+      if (first && first.score === second?.score) {
+        return invalidResolution('找到不止一次相符的现场，请再指定一件衣服或具体地点。', options);
+      }
+      return resolutionOutput(first ? { mode: 'read_only_hit', event: first.event } : { mode: 'empty_window' }, {
+        anchor, preset: 'past_point', note: 'Historical photo lookup.',
+      }, options);
+    }
     if (mode === 'read_only_fast' || (isCurrentStateQuery(query) && window.activeInstant)) {
       const event = window.activeInstant ?? window.activeMacro;
-      const fallbackCity = event ? (await deps.personaContext(false)).contract.identity.home_city : undefined;
       return resolutionOutput(event ? { mode: 'read_only_fast_hit', event } : { mode: 'empty_window' }, {
-        anchor, preset: 'now', fast: true, fallbackCity,
+        anchor, preset: 'now', fast: true,
         note: event ? 'Active event reused with zero LLM calls.' : 'No active event; debounce 30m.',
       }, options);
     }
@@ -136,14 +151,17 @@ export async function timelineResolve(
     if (!llm) {
       const event = matches[0];
       if (!event) return degradedResolution(anchor, options);
-      const { contract } = await deps.personaContext(false);
       return resolutionOutput({ mode: 'read_only_hit', event }, {
-        anchor, preset: 'past_range', fallbackCity: contract.identity.home_city,
+        anchor, preset: 'past_range',
         note: 'Matched historical event via keyword search.',
       }, options);
     }
 
-    const { contract: persona, should_constrain_generation: constrain } = await deps.personaContext(true);
+    // A history lookup may rank existing events, but must not ask a utility
+    // model to reconstruct today's persona or populate a legacy profile cache.
+    const writable = mode === 'allow_generate';
+    const { contract: persona, should_constrain_generation } = await deps.personaContext(writable);
+    const constrain = writable && should_constrain_generation;
     const candidates = await collectCandidates(deps.store, window.activeEvents, matches, anchor.now);
     const context = { query, mode, anchor, persona, constrain, candidates };
     const decision = await requestDecision(llm, deps, context);
@@ -151,7 +169,7 @@ export async function timelineResolve(
     if (!['now', 'past_range', 'past_point'].includes(preset)) return degradedResolution(anchor, options);
     const result = await applyDecision(decision, context, window, deps.store, options);
     return resolutionOutput(result, {
-      anchor, decision, preset, fallbackCity: persona.identity.home_city, note: describeResolution(result, decision),
+      anchor, decision, preset, note: describeResolution(result, decision),
     }, options);
   } catch {
     // Keep the public forgetfulness contract without returning provider or filesystem diagnostics.

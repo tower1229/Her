@@ -1,4 +1,5 @@
 import type { SceneDraft } from '../core/event_candidate';
+import { projectEpisode } from '../core/scene_city';
 import type { TimelineEventV3 } from '../lib/types';
 import { timestampMillis } from '../lib/timeline-time';
 import { isEventActiveAt, searchableText, type TimelineEventStore } from '../storage/timeline_event_store';
@@ -41,11 +42,17 @@ export function extractQueryTokens(query: string): string[] {
   return [...tokens];
 }
 
-export async function searchHistoricalCandidates(store: TimelineEventStore, query: string, limit = 15, throughIso?: string): Promise<TimelineEventV3[]> {
+export async function searchHistoricalCandidates(store: TimelineEventStore, query: string, limit = 15, throughIso?: string) {
+  return (await rankHistory(store, query, limit, throughIso)).map(item => item.event);
+}
+
+export async function rankHistory(store: TimelineEventStore, query: string, limit: number, throughIso?: string,
+  filter?: (event: TimelineEventV3) => boolean) {
   const tokens = extractQueryTokens(query);
   if (tokens.length === 0 || limit <= 0) return [];
   const scored: Array<{ event: TimelineEventV3; score: number }> = [];
   for await (const event of store.historicalEvents(throughIso)) {
+    if (filter && !filter(event)) continue;
     const hay = searchableText(event);
     let score = 0;
     for (const tok of tokens) {
@@ -57,7 +64,7 @@ export async function searchHistoricalCandidates(store: TimelineEventStore, quer
     scored.splice(index === -1 ? scored.length : index, 0, { event, score });
     if (scored.length > limit) scored.pop();
   }
-  return scored.map((s) => s.event);
+  return scored;
 }
 
 export interface LlmResolveDecision {
@@ -92,13 +99,14 @@ export async function collectCandidates(
   return [...byId.values()];
 }
 
-export function describeCandidate(event: TimelineEventV3, nowMs: number) {
+export function describeCandidate(source: TimelineEventV3, nowMs: number) {
+  const { event, city } = projectEpisode(source);
   return {
     event_id: event.event_id,
     timestamp: event.timestamp,
     local_date: event.local_date,
     location: event.location,
-    city: event.city,
+    city: city?.selector,
     action: event.action,
     activity_mode: event.activity_mode,
     appearance: event.appearance,
@@ -120,7 +128,8 @@ export const RESOLVE_SYSTEM_PROMPT = [
   '3. Macro event refinement: if a candidate has estimated_duration_minutes > 120, has no parent_event_tag, is currently active, and no active child phase covers now, set action="generate_new_fact" with parent_event_tag=<exact parent event_id>, distinct parent_event_phase, and parent_event_progress in [0,1]. NEVER refine an event that already has parent_event_tag.',
   '4. If mode is "read_only", NEVER output action="generate_new_fact".',
   '5. In "allow_generate", use "return_empty" for late-night sleep gaps or hard persona/rhythm conflicts, with a forgetfulness rationale_summary.',
-  '6. When generating, populate rich visual fields (city, lighting_hint, framing_hint, location_props, environment_mood, social_context, appearance) coherent with season, time_band, and persona.',
+  '6. Keep location an immediate setting. Only supply a grounded real city in city (CC/area/city for ambiguity). Omit unknown cities and landmarks. Never assume travel occurs at home.',
+  'Use grounded lighting_hint, framing_hint, location_props, environment_mood, social_context and appearance coherent with the event.',
   'Output strict JSON only matching:',
   '{"request_type":"now|past_point|past_range","time_interpretation":"string","action":"reuse_existing_fact|generate_new_fact|return_empty","selected_event_id":"optional","continuity":{"judged":true,"is_continuing":true,"reason":"string"},"rationale_summary":"string","generated_event":{"timestamp":"ISO","location":"string","city":"optional","action":"string","activity_mode":"leisure","appearance":"string","appearance_transition":"inherit|change_required|change_allowed","appearance_change_reason":"optional","emotion_primary":"string","emotion_secondary":"optional","environment_mood":"optional","social_context":"alone|with_friends|in_conversation|public","location_props":["string"],"lighting_hint":"optional","framing_hint":"optional","estimated_duration_minutes":60,"parent_event_tag":"optional","parent_event_phase":"optional","parent_event_progress":0.5,"confidence":0.8}}',
 ].join('\n');
