@@ -10,6 +10,9 @@ function modelText(content) {
 async function reply(body) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const sys = messages.filter((m) => m.role === 'system' || m.role === 'developer').map((m) => modelText(m.content)).join('\n');
+  // The host may append a second user-role message with runtime updates after the real prompt.
+  const turnStart = messages.findLastIndex(m => m.role === 'assistant') + 1;
+  const userText = slice => slice.filter(m => m.role === 'user').map(m => modelText(m.content)).join('\n');
   const lastUser = [...messages].reverse().find((m) => m.role === 'user');
   const rawUserText = modelText(lastUser?.content);
   const cleanUserText = rawUserText.replace(/\[TIMELINE_V3_CONTEXT\][\s\S]*?\[\/TIMELINE_V3_CONTEXT\]/g, '').trim();
@@ -64,6 +67,8 @@ async function reply(body) {
       kind: isExtractor ? 'extractor' : 'main',
       systemText: sys,
       rawUserText,
+      turnUserText: userText(messages.slice(turnStart)),
+      priorUserText: userText(messages.slice(0, turnStart)),
       responseFormat: body.response_format ?? null,
       toolCalls: toolCalls?.map(t => t.function.name) ?? [],
     },

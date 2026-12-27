@@ -1,0 +1,6 @@
+- Support reception mode:
+  - expressiveness: high
+  - pacing: fast
+  - closeness_preference: reserved
+  - emotional_intensity_tolerance: low
+  - first_need_when_distressed: clarity_first

@@ -3,6 +3,7 @@ import { TIMELINE_PLUGIN_ID, TIMELINE_VERSION, configSchema, readConfig, runWork
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { inspectLegacyEngagement } from './legacy-engagement.cjs';
+import { ownerWarnings } from './proactive-target.cjs';
 import { checkProactiveAutomation, hasRetiredHeartbeat, selectAgent } from './proactive-automation.mjs';
 
 function supportedFields(config, schema) {
@@ -90,6 +91,7 @@ function setup(options) {
     proactiveGreetingEnabled: greeting.enabled,
     automation,
     warnings: [
+      ...(greeting.enabled ? ownerWarnings(updated.commands?.ownerAllowFrom) : []),
       ...(hasRetiredHeartbeat(updated) ? ['Run openclaw doctor --fix to migrate retired heartbeat settings.'] : []),
       ...(legacy.status === 'blocked' ? [legacy.reason + ' Unverified consent blocks proactive greetings.'] : []),
     ],

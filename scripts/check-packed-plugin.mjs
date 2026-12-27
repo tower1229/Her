@@ -20,8 +20,16 @@ function checkSyncJunction(temp, pluginRoot, id) {
 export function checkPackedCli({ pluginRoot, nodeBin, npmCli, temp, env }) {
   const { bin, name } = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'package.json'), 'utf8'));
   checkSyncJunction(temp, pluginRoot, name);
-  for (const file of ['README.md', 'README_ZH.md', 'CHANGELOG.md',
-    ...fs.readdirSync(path.join(pluginRoot, 'docs')).filter(name => name.endsWith('.md')).map(name => 'docs/' + name)]) {
+  const icon = fs.readFileSync(path.join(pluginRoot, 'assets', 'icon.png'));
+  assert.equal(icon.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.ok(icon.length <= 512 * 1024, 'ClawHub catalog icon exceeds 512 KiB');
+  const docs = path.join(pluginRoot, 'docs');
+  const verifier = path.join(docs, 'protocols', 'interaction-preferences', 'v1', 'examples', 'verify.mjs');
+  const check = spawnSync(nodeBin, [verifier], { cwd: temp, encoding: 'utf8', timeout: 15_000, env, windowsHide: true });
+  assert.equal(check.status, 0, check.error?.message || check.stderr || check.stdout);
+  const guides = fs.readdirSync(docs, { recursive: true }).filter(file => file.endsWith('.md'));
+  for (const file of ['README.md', 'README_ZH.md', 'CHANGELOG.md', 'skills/timeline-skill/SKILL.md',
+    ...guides.map(file => path.join('docs', file))]) {
     const markdown = fs.readFileSync(path.join(pluginRoot, file), 'utf8');
     for (const [, target] of markdown.matchAll(/\]\(([^)#\s]+)(?:#[^)]*)?\)/g)) {
       if (/^[a-z]+:/i.test(target)) continue;
@@ -37,7 +45,7 @@ export function checkPackedCli({ pluginRoot, nodeBin, npmCli, temp, env }) {
   const releaseScripts = fs.readdirSync(path.join(pluginRoot, 'scripts')).sort();
   assert.deepEqual(releaseScripts, [
     'doctor-openclaw-workspace.mjs', 'legacy-engagement.cjs', 'proactive-automation.mjs',
-    'setup-openclaw-workspace.mjs', 'workspace-config.mjs',
+    'proactive-target.cjs', 'setup-openclaw-workspace.mjs', 'workspace-config.mjs',
   ]);
   for (const dir of ['node_modules', 'memory', 'src', 'coverage', '.env']) {
     assert.ok(!fs.existsSync(path.join(pluginRoot, dir)), 'Unexpected package path ' + dir);
@@ -83,11 +91,11 @@ export async function checkConsentImport({ workspaceDir, pluginId, registry, rel
   const hook = name => registry.typedHooks.find(h => h.pluginId === pluginId && h.hookName === name).handler;
   const sessionKey = 'agent:main:main';
   await hook('message_received')({
-    from: 'test-owner', content: 'hello', messageId: reload ? 'after' : 'before', sessionKey,
-  }, { channelId: 'test', sessionKey });
+    from: 'test-owner', content: 'hello', timestamp: Date.now(), messageId: reload ? 'after' : 'before', sessionKey,
+  }, { channelId: 'test', senderId: 'test-owner', conversationId: 'test-owner', sessionKey });
   const result = await hook('heartbeat_prompt_contribution')(
     { agentId: 'main', sessionKey, heartbeatName: 'Proactive check (main)' },
-    { agentId: 'main', sessionKey, trigger: 'heartbeat' },
+    { agentId: 'main', sessionKey, trigger: 'heartbeat', channelId: 'test', chatId: 'test-owner' },
   );
   assert.match(result?.prependContext ?? '', /opted_out/);
   assert.match(result.prependContext, /NO_REPLY/);

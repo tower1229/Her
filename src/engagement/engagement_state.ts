@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import { isValidTimezone } from '../lib/timeline-time';
 import { readBoolean, readNonBlankString, readPositiveInteger } from '../lib/config-values';
 import { timelinePartitionId, type KeyedStoreV2Like } from '../storage/keyed_store_adapter';
 import { migrateLegacyEngagement } from './legacy_migration';
@@ -28,6 +29,7 @@ export interface ResolvedProactiveGreetingConfig {
   pendingSendTimeoutMinutes: number;
   singleUserGuard: boolean;
   userTimezone: string;
+  confirmedUserTimezone?: string;
   activeHours: ResolvedActiveHours;
 }
 
@@ -52,6 +54,7 @@ export function resolveProactiveGreetingConfig(
     pendingSendTimeoutMinutes: readPositiveInteger(pg.pendingSendTimeoutMinutes, 20),
     singleUserGuard: readBoolean(pg.singleUserGuard, true),
     userTimezone,
+    confirmedUserTimezone: preferred && /^[a-z]/i.test(preferred) && isValidTimezone(preferred) ? preferred : undefined,
     activeHours: {
       start: readNonBlankString(pg.activeHoursStart) || '09:00',
       end: readNonBlankString(pg.activeHoursEnd) || '21:30',
@@ -130,6 +133,7 @@ export class EngagementStateStore {
       checkEngagementState(previous);
       if (previous) {
         base.proactive_opt_out = previous.proactive_opt_out;
+        if (previous.contact_pause) base.contact_pause = previous.contact_pause;
         base.contact_scope_status = previous.contact_scope_status;
         base.primary_contact_fingerprint = previous.primary_contact_fingerprint;
         base.last_proactive_checkin_at = previous.last_proactive_checkin_at;

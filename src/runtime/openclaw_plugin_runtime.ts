@@ -1,4 +1,8 @@
+import * as path from 'node:path';
 import { KeyedAsyncQueue, type AnyAgentTool, type OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
+import { isPrivateInbound } from '../engagement/contact_scope';
+import { readInteractionPreferences } from '../engagement/interaction_preferences';
+import { verifyHeartbeatRoute } from './heartbeat_route';
 import { buildConversationStickinessFromMessages, extractMessageText, messageRole } from '../core/conversation_context';
 import {
   buildDynamicTimelinePromptContext,
@@ -15,9 +19,9 @@ import {
 import { TIMELINE_PLUGIN_ID, TIMELINE_PLUGIN_VERSION } from '../plugin_metadata';
 import { timelineResolve, timelineResolveToolSpec, type TimelineResolveInput } from '../tools/timeline_resolve';
 import { timelineTransition, timelineTransitionToolSpec, type TimelineTransitionInput } from '../tools/timeline_transition';
-import { runBackgroundExtraction } from './background_extractor';
-import { PERSONA_LIFECYCLE_TOOL_NAMES, handlePersonaLifecycleAfterToolCall } from './persona_lifecycle_hook';
-import { createTimelineRuntime, type TimelineRuntime } from './timeline_scope';
+import { PERSONA_TURN_TOOLS, runBackgroundExtraction } from './background_extractor';
+import { handlePersonaLifecycleAfterToolCall } from './persona_lifecycle_hook';
+import { createTimelineRuntime, resolveWorkspaceDir, type TimelineRuntime } from './timeline_scope';
 
 export { resolveRuntimeConfig, resolveWorkspaceDir, type TimelineV3RuntimeConfig } from './timeline_scope';
 
@@ -167,9 +171,24 @@ function registerPromptContext(api: OpenClawPluginApi, { scope, config }: Timeli
   }, { priority: 0 });
 }
 
-function registerExtraction(api: OpenClawPluginApi, { scope, config }: TimelineRuntime): void {
+// No transcript, provider response, file path or arbitrary exception text in host logs.
+function extractionFailure(error: unknown): string {
+  const message = error instanceof Error ? error.message : '';
+  if (/timeout|timed out|abort/i.test(message)) return 'timeout';
+  if (/401|403|unauthorized|forbidden|permission/i.test(message)) return 'access_denied';
+  if (/429|rate limit/i.test(message)) return 'rate_limit';
+  if (/json/i.test(message)) return 'invalid_json';
+  if (/llm\.complete/i.test(message)) return 'model_unavailable';
+  if (/agent context|workspace/i.test(message)) return 'invalid_scope';
+  if (/store|sqlite|retained/i.test(message)) return 'storage';
+  return 'unknown';
+}
+
+function registerExtraction(api: OpenClawPluginApi, { scope, config }: TimelineRuntime, personaRuns: Set<string>): void {
   const queue = new KeyedAsyncQueue();
   api.on('agent_end', async (event, ctx) => {
+    const runId = event.runId || ctx.runId;
+    if (runId && personaRuns.delete(runId)) return;
     if (!config.enableAsyncExtraction || !event?.success) return;
     try {
       const invocation = scope(ctx);
@@ -182,13 +201,18 @@ function registerExtraction(api: OpenClawPluginApi, { scope, config }: TimelineR
         const reason = result.reason.split(':', 1)[0];
         api.logger?.info?.(`timeline agent_end extract: extracted=${result.extracted} written=${result.written} reason=${reason}`);
       });
-    } catch {
-      api.logger?.warn?.('Timeline background extraction failed.');
+    } catch (error) {
+      api.logger?.warn?.('Timeline background extraction failed: ' + extractionFailure(error));
     }
   });
 }
 
 function registerGreetings(api: OpenClawPluginApi, { scope }: TimelineRuntime): void {
+  const bound = ({ workspaceDir, agentId }: ReturnType<typeof scope>) => {
+    const configured = Object.keys(api.config?.agents?.entries ?? {});
+    return (configured.length ? configured.includes(agentId) : agentId === 'main') &&
+      !path.relative(resolveWorkspaceDir(api, { agentId }), workspaceDir);
+  };
   api.on('heartbeat_prompt_contribution', async (event, ctx) => {
     const greeting = api.pluginConfig?.proactiveGreeting as { enabled?: boolean; agentId?: string } | undefined;
     if (greeting?.enabled !== true) return;
@@ -198,45 +222,79 @@ function registerGreetings(api: OpenClawPluginApi, { scope }: TimelineRuntime): 
       return;
     }
     let invocation: ReturnType<typeof scope>;
+    let targetFingerprint: string | undefined;
     try {
       invocation = scope(ctx, event);
+      const { workspaceDir, agentId } = invocation;
+      if (selected && selected !== agentId) return;
+      if (!bound(invocation)) return declineGreeting('scope_unavailable');
+      targetFingerprint = await verifyHeartbeatRoute(agentId, workspaceDir, event, ctx, api.config.commands?.ownerAllowFrom);
+      if (!targetFingerprint) return declineGreeting('scope_unavailable');
+      ctx.hookInvocation?.assertActive();
     } catch {
       api.logger?.warn?.('Timeline greeting skipped because the agent or workspace could not be verified.');
       return declineGreeting('scope_unavailable');
     }
-    const { workspaceDir, agentId, store, currentTime, personaContext, greetingDeps } = invocation;
-    if (selected && selected !== agentId) return;
+    const { workspaceDir, store, currentTime, personaContext, greetingDeps } = invocation;
     return prepareProactiveHeartbeatContribution(
       {
-        workspaceDir, sessionKey: ctx.sessionKey || event.sessionKey, runId: ctx.runId,
+        workspaceDir, targetFingerprint, sessionKey: ctx.sessionKey || event.sessionKey, runId: ctx.runId,
         channel: ctx.channel, channelId: ctx.channelId, accountId: ctx.accountId, chatId: ctx.chatId,
       },
       {
         ...greetingDeps(),
-        onUnavailable: () => api.logger?.warn?.('Timeline greeting skipped because state could not be verified.'),
+        readPreferences: () => {
+          ctx.hookInvocation?.assertActive();
+          if (ctx.memoryAudience) ctx.assertMemoryAudienceCurrent?.();
+          return readInteractionPreferences(workspaceDir);
+        },
+        onUnavailable: () => api.logger?.warn?.('Timeline greeting skipped because state or preferences could not be verified.'),
         activeTimelineEvent: async () => {
           const { now } = await currentTime();
           const window = await store.listRecentWindow(now, 24);
           return window.activeInstant ?? window.activeMacro;
         },
-        personaContract: async () => (await personaContext()).contract,
+        personaContract: async () => {
+          const { contract, trace } = await personaContext();
+          if (trace.source_kind === 'persona_profile') return contract;
+          return { ...contract, soul: { ...contract.soul, closeness_preference: undefined } };
+        },
       },
     );
   });
 
   api.on('message_received', async (event, ctx) => {
-    await handleTypedMessageReceived(event, ctx, scope(ctx, event).greetingDeps());
+    const invocation = scope(ctx, event);
+    if (!bound(invocation) || !isPrivateInbound(event, ctx)) return;
+    const result = await handleTypedMessageReceived(event, ctx, invocation.greetingDeps());
+    if (result.contact_pause?.kind === 'until_confirmed' && result.last_error?.code === 'contact_timezone_unconfirmed' &&
+        result.last_user_message_at === result.last_error.ts) {
+      api.logger?.warn?.('Timeline contact is paused pending explicit confirmation. Check the recipient timezone.');
+    }
   });
 
   api.on('message_sent', async (event, ctx) => {
-    await handleTypedMessageSent(event, ctx, scope(ctx, event).greetingDeps());
+    const invocation = scope(ctx, event);
+    if (bound(invocation)) await handleTypedMessageSent(event, ctx, invocation.greetingDeps());
   });
 }
 
-function registerPersonaLifecycle(api: OpenClawPluginApi, { scope }: TimelineRuntime): void {
+function registerPersonaLifecycle(api: OpenClawPluginApi, { scope }: TimelineRuntime, personaRuns: Set<string>): void {
   api.on(
     'after_tool_call',
     async (event, ctx) => {
+      // Code mode may omit nested tool calls from agent_end messages.
+      // Keep only bounded run IDs, never a session-wide suspension.
+      if (!PERSONA_TURN_TOOLS.some(name => name === event.toolName)) return;
+      const runId = event.runId || ctx.runId;
+      if (runId) {
+        personaRuns.add(runId);
+        if (personaRuns.size > 512) {
+          const oldest = personaRuns.values().next().value;
+          if (oldest) personaRuns.delete(oldest);
+        }
+      }
+      if (event.toolName === 'persona_interview_advance') return;
       try {
         const { workspaceDir, agentId, store } = scope(ctx);
         const res = await handlePersonaLifecycleAfterToolCall({
@@ -254,7 +312,7 @@ function registerPersonaLifecycle(api: OpenClawPluginApi, { scope }: TimelineRun
         api.logger?.warn?.('Timeline persona lifecycle hook failed.');
       }
     },
-    { matcher: [...PERSONA_LIFECYCLE_TOOL_NAMES] },
+    { matcher: PERSONA_TURN_TOOLS },
   );
 }
 
@@ -264,7 +322,8 @@ export function registerTimelineV3Plugin(api: OpenClawPluginApi): void {
   registerMemory(api, runtime);
   registerStatusCommand(api, runtime);
   registerPromptContext(api, runtime);
-  registerExtraction(api, runtime);
+  const personaRuns = new Set<string>();
+  registerExtraction(api, runtime, personaRuns);
   registerGreetings(api, runtime);
-  registerPersonaLifecycle(api, runtime);
+  registerPersonaLifecycle(api, runtime, personaRuns);
 }

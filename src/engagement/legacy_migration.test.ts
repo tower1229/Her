@@ -37,8 +37,8 @@ describe('v2 engagement consent migration', () => {
       last_proactive_checkin_at: original.last_proactive_checkin_at,
     });
     const inbound = (content: string, messageId: string) => handleTypedMessageReceived({
-      from: 'user-a', content, messageId, timestamp: Date.parse('2026-12-23T01:00:00Z'),
-    }, { channelId: 'test' }, deps);
+      from: 'user-a', content, messageId, timestamp: Date.parse('2026-12-23T01:00:00Z') + Number.parseInt(messageId, 10),
+    }, { channelId: 'test', conversationId: 'user-a', senderId: 'user-a', sessionKey: 'agent:main:main' }, deps);
     await Promise.all([inbound('hello', '1'), inbound('hi', '2')]);
     expect((await store.load(workspaceDir)).contact_scope_status).toBe('single');
     const denied = await prepareProactiveHeartbeatContribution({ workspaceDir }, { ...deps, now });
@@ -69,7 +69,10 @@ describe('v2 engagement consent migration', () => {
       legacy_migration: 'imported', proactive_opt_out: true, last_proactive_checkin_at: started, pending_proactive_send: false,
     });
     const bob = new EngagementStateStore(backend, 'bob', 'private');
-    await handleTypedMessageReceived({ from: 'user-a', content: '恢复问候' }, {}, { workspaceDir, store: bob, now, pluginConfig });
+    await handleTypedMessageReceived({
+      from: 'user-a', content: '恢复问候', timestamp: now().getTime(), messageId: 'resume',
+    }, { channelId: 'test', senderId: 'user-a', conversationId: 'user-a', sessionKey: 'agent:bob:main' },
+    { workspaceDir, store: bob, now, pluginConfig });
     expect((await bob.load(workspaceDir)).proactive_opt_out).toBe(false);
     expect((await store.load(workspaceDir)).proactive_opt_out).toBe(true);
   });

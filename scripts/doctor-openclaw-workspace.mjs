@@ -4,6 +4,7 @@ import { TIMELINE_PLUGIN_ID, TIMELINE_VERSION, readConfig, runWorkspaceCli, time
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { inspectLegacyEngagement } from './legacy-engagement.cjs';
+import { ownerWarnings } from './proactive-target.cjs';
 import { checkProactiveAutomation, hasRetiredHeartbeat } from './proactive-automation.mjs';
 
 export function diagnoseTimelineV3({ workspaceDir, configPath, agentId, automationId }) {
@@ -48,6 +49,7 @@ export function diagnoseTimelineV3({ workspaceDir, configPath, agentId, automati
       }
       greetingsEnabled = entry.config?.proactiveGreeting?.enabled === true;
       if (greetingsEnabled) {
+        warnings.push(...ownerWarnings(cfg.commands?.ownerAllowFrom));
         try {
           const owner = entry.config.proactiveGreeting.agentId;
           if (!owner && Object.keys(cfg.agents?.entries ?? {}).length > 1) {

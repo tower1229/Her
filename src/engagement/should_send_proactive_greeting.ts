@@ -1,6 +1,8 @@
 import { parseClockToMinutes } from '../lib/time-utils';
 import type { TimelineEventV3 } from '../lib/types';
-import type { PersonaContractV1 } from '../persona/persona_contract';
+import type { PersonaContractV1, PersonaClosenessPreference } from '../persona/persona_contract';
+import { effectiveCloseness } from './interaction_preferences';
+import { isPaused } from './contact_pause';
 import type {
   EngagementDecisionSummary,
   EngagementStateV3,
@@ -16,6 +18,7 @@ export type IdleCheckinReasonCode =
   | 'min_interval_not_reached'
   | 'migration_blocked'
   | 'opted_out'
+  | 'temporarily_paused'
   | 'penalty_threshold_not_reached'
   | 'pending_send_inflight'
   | 'multi_contact_workspace'
@@ -65,20 +68,11 @@ function isWithinSleepWindow(
   return ranges.some((range) => isWithinActiveHours(localMinutes, { start: range.start, end: range.end }));
 }
 
-function resolveClosenessMultipliers(persona?: PersonaContractV1 | null): {
-  idleMultiplier: number;
-  intervalMultiplier: number;
-  closeness: string;
-} {
-  const pref = persona?.soul.closeness_preference;
-  if (pref === 'proactive') {
-    return { idleMultiplier: 0.75, intervalMultiplier: 0.85, closeness: 'proactive' };
-  }
-  if (pref === 'reserved') {
-    return { idleMultiplier: 1.5, intervalMultiplier: 1.5, closeness: 'reserved' };
-  }
-  return { idleMultiplier: 1, intervalMultiplier: 1, closeness: pref || 'respectful' };
-}
+const CLOSENESS_MULTIPLIERS = {
+  proactive: { idleMultiplier: 0.75, intervalMultiplier: 0.85 },
+  reserved: { idleMultiplier: 1.5, intervalMultiplier: 1.5 },
+  respectful: { idleMultiplier: 1, intervalMultiplier: 1 },
+} satisfies Record<PersonaClosenessPreference, { idleMultiplier: number; intervalMultiplier: number }>;
 
 function resolveLocalClock(now: Date, timeZone: string): { label: string; minutes: number | null } {
   try {
@@ -134,13 +128,14 @@ export function shouldSendProactiveGreeting(
   config: ResolvedProactiveGreetingConfig,
   activeTimelineEvent?: TimelineEventV3 | null,
   persona?: PersonaContractV1 | null,
+  closeness: PersonaClosenessPreference = effectiveCloseness(undefined, persona?.soul.closeness_preference),
 ): IdleCheckinDecision {
   const timeZone = resolveTimeZone(state, config, persona);
   const localClock = resolveLocalClock(now, timeZone);
   const idleHours = hoursSince(state.last_user_message_at, now) ?? 0;
   const hoursSinceCheckin = hoursSince(state.last_proactive_checkin_at, now);
   const penaltyActive = state.unanswered_proactive_count >= config.unansweredPenaltyThreshold;
-  const { idleMultiplier, intervalMultiplier, closeness } = resolveClosenessMultipliers(persona);
+  const { idleMultiplier, intervalMultiplier } = CLOSENESS_MULTIPLIERS[closeness];
   const baseIdleHours = penaltyActive ? config.unansweredPenaltyIdleHours : config.idleThresholdHours;
   const requiredIdleHours = Number(Math.max(4, baseIdleHours * idleMultiplier).toFixed(2));
   const requiredMinIntervalHours = Number((config.minHoursBetweenCheckins * intervalMultiplier).toFixed(2));
@@ -168,7 +163,10 @@ export function shouldSendProactiveGreeting(
   if (state.proactive_opt_out) {
     return buildDecision(false, 'opted_out', idleHours, localClock.label, snapshot);
   }
-  if (config.singleUserGuard && state.contact_scope_status === 'conflict') {
+  if (isPaused(state.contact_pause, now)) {
+    return buildDecision(false, 'temporarily_paused', idleHours, localClock.label, snapshot);
+  }
+  if (state.contact_scope_status === 'conflict') {
     return buildDecision(false, 'multi_contact_workspace', idleHours, localClock.label, snapshot);
   }
   if (state.pending_proactive_send) {

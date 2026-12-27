@@ -1,0 +1,3 @@
+- Support reception mode:
+  - expressiveness: medium
+  - pacing: slow

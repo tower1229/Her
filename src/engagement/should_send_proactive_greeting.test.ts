@@ -33,6 +33,63 @@ describe('shouldSendProactiveGreeting v3 (TC-11.1 ~ TC-11.4)', () => {
     expect(decision).toMatchObject({ ok: false, reason_code: 'quiet_hours' });
   });
 
+  it.each([
+    ['reserved', 10.5, 36, 108],
+    ['respectful', 7, 24, 72],
+    ['proactive', 5.25, 20.4, 54],
+  ] as const)('J07 compares unrounded seconds at all %s thresholds, overriding legacy once', (closeness, idle, interval, penalty) => {
+    const legacy = emptyPersonaContract();
+    legacy.soul.closeness_preference = closeness === 'reserved' ? 'proactive' : 'reserved';
+    const earlier = (hours: number, seconds = 0) => new Date(daytime.getTime() - hours * 3_600_000 - seconds * 1000).toISOString();
+    for (const offset of [-1, 0, 1]) {
+      for (const gate of ['idle', 'interval', 'penalty', 'floor']) {
+        const requiredIdleHours = gate === 'penalty' ? penalty : gate === 'floor' ? 4 : idle;
+        const decision = shouldSendProactiveGreeting({
+          ...createDefaultEngagementState('Asia/Shanghai'),
+          unanswered_proactive_count: gate === 'penalty' ? 2 : 0,
+          last_user_message_at: gate === 'interval' ? earlier(150) : earlier(requiredIdleHours, offset),
+          last_proactive_checkin_at: gate === 'interval' ? earlier(interval, offset) : null,
+        }, daytime, makeConfig(gate === 'floor' ? { idleThresholdHours: 2 } : {}), null, legacy, closeness);
+        expect(decision.ok).toBe(offset >= 0);
+        expect(decision.rule_snapshot).toMatchObject({
+          requiredIdleHours, requiredMinIntervalHours: interval, closenessPreference: closeness,
+        });
+        if (offset < 0) {
+          expect(decision.reason_code).toBe(gate === 'penalty' ? 'penalty_threshold_not_reached' : 'min_interval_not_reached');
+        }
+      }
+    }
+  });
+
+  it('J07 includes the start, excludes the end and respects sleep with a proactive preference', () => {
+    const state = { ...createDefaultEngagementState('UTC'), last_user_message_at: '2026-12-23T01:00:00Z' };
+    const config = makeConfig();
+    const persona = emptyPersonaContract();
+    persona.world_rhythm_constraints = { sleep: { start: '12:00', end: '14:00' } };
+    const check = (time: string) => shouldSendProactiveGreeting(
+      state, new Date('2026-12-25T' + time + '+08:00'), config, null, persona, 'proactive',
+    ).reason_code;
+    expect(check('08:59:59')).toBe('quiet_hours');
+    expect(check('09:00:00')).toBe('allowed');
+    expect(check('12:00:00')).toBe('quiet_hours');
+    expect(check('14:00:00')).toBe('allowed');
+    expect(check('21:29:59')).toBe('allowed');
+    expect(check('21:30:00')).toBe('quiet_hours');
+  });
+
+  it('J10 honors the UTC cutoff, preserves opt-out and never treats an indefinite pause as expired', () => {
+    const state = {
+      ...createDefaultEngagementState('UTC'), last_user_message_at: '2026-12-23T01:00:00Z',
+      contact_pause: { kind: 'until' as const, until_utc: daytime.toISOString() },
+    };
+    const before = new Date(daytime.getTime() - 1);
+    expect(shouldSendProactiveGreeting(state, before, makeConfig()).reason_code).toBe('temporarily_paused');
+    expect(shouldSendProactiveGreeting(state, daytime, makeConfig()).ok).toBe(true);
+    expect(shouldSendProactiveGreeting({ ...state, proactive_opt_out: true }, daytime, makeConfig()).reason_code).toBe('opted_out');
+    expect(shouldSendProactiveGreeting({ ...state, contact_pause: { kind: 'until_confirmed' } }, daytime, makeConfig()).reason_code)
+      .toBe('temporarily_paused');
+  });
+
   it('supports overnight windows and treats their end as exclusive', () => {
     const state = { ...createDefaultEngagementState('UTC'), last_user_message_at: '2026-12-23T01:00:00Z' };
     const config = makeConfig({ activeHours: { start: '22:00', end: '07:00', timezone: 'UTC' } });

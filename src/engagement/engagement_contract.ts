@@ -17,6 +17,8 @@ export interface EngagementErrorSummary {
   message: string;
 }
 
+export type ContactPause = { kind: 'until'; until_utc: string } | { kind: 'until_confirmed' };
+
 export interface EngagementStateV3 {
   schema_version: typeof ENGAGEMENT_SCHEMA_VERSION;
   state_revision: number;
@@ -42,6 +44,7 @@ export interface EngagementStateV3 {
   proactive_greeting_enabled: boolean;
   idle_threshold_hours: number;
   proactive_opt_out: boolean;
+  contact_pause?: ContactPause;
   unanswered_proactive_count: number;
   last_heartbeat_checked_at: string | null;
   last_decision: EngagementDecisionSummary | null;
@@ -91,11 +94,20 @@ function validKeys(value: unknown): boolean {
   return Array.isArray(value) && value.every(key => typeof key === 'string' && key.length > 0);
 }
 
+function validPause(pause: ContactPause | undefined): boolean {
+  if (pause === undefined) return true;
+  if (!pause || typeof pause !== 'object' || Array.isArray(pause)) return false;
+  if (pause.kind === 'until_confirmed') return Object.keys(pause).length === 1;
+  return pause.kind === 'until' && Object.keys(pause).length === 2 &&
+    typeof pause.until_utc === 'string' && /^\d{4}-\d{2}-\d{2}T\S+Z$/.test(pause.until_utc) &&
+    validTimestamp(pause.until_utc);
+}
+
 function validConsent(state: EngagementStateV3): boolean {
   const status = state.contact_scope_status;
   const fingerprint = state.primary_contact_fingerprint;
   const migration = state.legacy_migration;
-  if (typeof state.proactive_opt_out !== 'boolean') return false;
+  if (typeof state.proactive_opt_out !== 'boolean' || !validPause(state.contact_pause)) return false;
   if (migration !== undefined && !['fresh', 'blocked', 'imported'].includes(migration)) return false;
   if (!['unknown', 'single', 'conflict'].includes(status)) return false;
   if (fingerprint === null) return status !== 'single';

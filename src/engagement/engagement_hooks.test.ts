@@ -16,6 +16,27 @@ describe('engagement_hooks v3 — typed hooks & no HEARTBEAT.md (TC-11.3 ~ TC-11
     expect(await store.load(workspaceDir)).toMatchObject({ proactive_opt_out: true, contact_scope_status: 'conflict' });
   });
 
+  it('preserves prior refusal and unanswered penalties when a late or unbound contact tries to resume', async () => {
+    const workspaceDir = '/ws/contact-upgrade';
+    const store = new EngagementStateStore(createInMemoryKeyedStoreV2<EngagementStateV3>());
+    await store.update(workspaceDir, 'UTC', state => ({
+      ...state, proactive_opt_out: true, unanswered_proactive_count: 2, last_proactive_checkin_at: '2026-12-25T12:00:00Z',
+    }));
+    const deps = {
+      store, workspaceDir, hostConfig: { commands: { ownerAllowFrom: ['telegram:ann'] } },
+      now: () => new Date('2026-12-25T14:00:00Z'),
+    };
+    const ctx = { sessionKey: 'agent:main:main', channelId: 'other', senderId: 'ann', conversationId: 'ann' };
+    for (const content of ['今天不要主动联系我', '恢复问候']) {
+      const state = await handleTypedMessageReceived({
+        from: 'ann', timestamp: Date.parse('2026-12-25T11:00:00Z'), messageId: content, content,
+      }, ctx, deps);
+      expect(state.proactive_opt_out).toBe(true);
+      expect(state.contact_pause).toBeUndefined();
+      expect(state.unanswered_proactive_count).toBe(2);
+    }
+  });
+
   it('reserves only one concurrent heartbeat and skips disabled scene and persona reads', async () => {
     const workspaceDir = '/ws/race';
     const store = new EngagementStateStore(createInMemoryKeyedStoreV2<EngagementStateV3>());
@@ -48,8 +69,8 @@ describe('engagement_hooks v3 — typed hooks & no HEARTBEAT.md (TC-11.3 ~ TC-11
     expect((await store.load(ws)).proactive_opt_out).toBe(true);
 
     await handleTypedMessageReceived(
-      { from: 'user-a', content: '现在可以主动联系我了', messageId: 'm2' },
-      { channelId: 'telegram' },
+      { from: 'user-a', content: '现在可以主动联系我了', messageId: 'm2', timestamp: Date.parse('2026-12-25T01:05:00Z') },
+      { channelId: 'telegram', conversationId: 'user-a', senderId: 'user-a', sessionKey: 'agent:main:main' },
       { workspaceDir: ws, store, pluginConfig, now: () => new Date('2026-12-25T01:05:00Z') },
     );
     expect((await store.load(ws)).proactive_opt_out).toBe(false);
@@ -108,6 +129,7 @@ describe('engagement_hooks v3 — typed hooks & no HEARTBEAT.md (TC-11.3 ~ TC-11
     { contact_scope_status: 'broken' }, { legacy_migration: 'invalid' },
     { unanswered_proactive_count: -1 }, { last_proactive_checkin_at: 'invalid' },
     { pending_proactive_send: null }, { pending_proactive_send: true }, { recent_inbound_dedupe_keys: ['ok', false] },
+    { contact_pause: { kind: 'until', until_utc: 'bad' } },
   ])('declines on invalid persisted state %j and preserves it for recovery', async patch => {
     const backend = createInMemoryKeyedStoreV2<EngagementStateV3>();
     const workspaceDir = '/ws/damaged';

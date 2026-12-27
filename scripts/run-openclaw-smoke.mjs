@@ -1,5 +1,6 @@
 // Real OpenClaw >=2026.12.21 integration smoke & optional Mock-Provider Gateway E2E.
 import assert from 'node:assert/strict';
+import { hostExport } from './host-export.mjs';
 import { runGatewayE2e } from './gateway-probe.mjs';
 import { npmCliPath, packPlugin } from './plugin-package.mjs';
 import { checkConsentImport, checkPackedCli, checkScopedWrites } from './check-packed-plugin.mjs';
@@ -7,28 +8,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 const scriptPath = fileURLToPath(import.meta.url);
 const repoRoot = path.resolve(path.dirname(scriptPath), '..');
 const pluginId = 'stella-timeline-plugin';
-
-async function hostExport(dist, prefixes, name, options = {}) {
-  const prefixList = Array.isArray(prefixes) ? prefixes : [prefixes];
-  const files = fs.readdirSync(dist).filter((n) => prefixList.some((p) => n.startsWith(p)) && /\.(?:mjs|js)$/.test(n));
-  for (const file of files) {
-    const source = fs.readFileSync(path.join(dist, file), 'utf8');
-    if (!source.includes(name)) continue;
-    const alias = source.match(new RegExp(`\\b${name} as ([\\w$]+)`))?.[1]
-      || source.match(new RegExp(`([\\w$]+) as ${name}\\b`))?.[1];
-    const mod = await import(pathToFileURL(path.join(dist, file)).href);
-    const resolved = mod[name] || (alias ? mod[alias] : undefined);
-    if (typeof resolved === 'function') return resolved;
-  }
-  if (options.optional) return null;
-  throw new Error(`Required host export missing: ${name}`);
-}
 
 if (!process.argv.includes('--probe')) {
   const hostRoot = path.resolve(process.env.OPENCLAW_PACKAGE_ROOT || path.join(repoRoot, 'node_modules/openclaw'));

@@ -1,8 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-
-const inspectHint = 'Inspect the existing Proactive check with openclaw automations list --all and openclaw automations show <job-id>.';
+import { inspectHint, verifyJob } from './proactive-target.cjs';
 
 function cliCommand() {
   // npm installs a .cmd shim on Windows. Invoke its JS entry without a shell.
@@ -58,18 +57,6 @@ export function selectAgent(config, workspaceDir, agentId) {
   const matching = entries.filter(([, entry]) => entry.workspace && path.relative(workspaceDir, entry.workspace) === '');
   if (matching.length === 1) return matching[0][0];
   throw new Error('Multiple agents configured. Select the intended owner with --agent <id>.');
-}
-
-function verifyJob(job, agent, jobId) {
-  if (!job || job.agentId !== agent || typeof job.enabled !== 'boolean' || typeof jobId !== 'string' ||
-      job.id !== jobId || !/^[A-Za-z0-9][\w.-]{0,127}$/.test(jobId) ||
-      job.payload?.kind !== 'agentTurn') {
-    throw new Error('The selected automation is not an agent turn for the requested agent. ' + inspectHint);
-  }
-  if (job.delivery?.mode !== 'announce' || job.delivery.directPolicy === 'block' ||
-      job.delivery.target !== 'owner' || job.delivery.to || job.delivery.channel) {
-    throw new Error('Expected owner DM delivery. Review the automation target before enabling greetings. ' + inspectHint);
-  }
 }
 
 // Never add, recreate, reschedule or retarget a job. A renamed or migrated

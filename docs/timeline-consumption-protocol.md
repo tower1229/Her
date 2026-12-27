@@ -1,59 +1,116 @@
-# Timeline 下游消费协议（v3.0）
+# 怎样读取和更新一段场景
 
-> 目的：定义聊天层、`Stella-Selfie` 与 `Zhuang-Yan` 消费及联动 Her v3.0 的稳定协议。
+[文档首页](README.md) · [选择模式](#先选查询方式) · [读懂结果](#读取返回值) · [走完一次散步](#用一次散步验证读写) · [模型调用边界](timeline-llm-runtime-boundary.md) · [协作接口](tri-component-contract-v2.md)
 
----
+如果只想知道“现在有没有一段已经记录的活动”，在私聊里发 `/timeline`，或对 `timeline_resolve` 使用 `read_only_fast`。两者都不会为查询调用模型。
 
-## 1. 面向 `Stella-Selfie` 与视觉下游的消费协议（`result.consumption`）
+## 先选查询方式
 
-`timeline_resolve` 在成功返回且存在 `result` 时，稳定消费入口为 `result.consumption`（下游**不要**依赖 `episodes[0]`、`trace` 或 `notes`）。
+| 想做什么 | 输入 | 调用模型 | 能否新增场景 |
+| --- | --- | --- | --- |
+| 只看当前活跃场景 | `{"mode":"read_only_fast"}` | 不调用 | 否 |
+| 从已有记录里找昨晚的活动 | `{"mode":"read_only","query":"昨晚在做什么？"}` | 可能 | 否 |
+| 允许结合人物作息补出一段场景 | `{"mode":"allow_generate","query":"现在在做什么？"}` | 可能 | 可以，须通过校验 |
 
-### 1.1 零 LLM 快路径与增强视觉锚点
+`allow_generate` 是默认模式。后两种模式需要非空 `query`。当查询明确指向现在且命中活跃的短时场景时，直接返回已有场景。`read_only_fast` 始终查当前状态，即使给了历史问题也不会转做历史检索。它先找短时场景，再看持续事件。
 
-下游需要保证零调用时，使用 `timeline_resolve({ mode: "read_only_fast" })`。该模式允许省略 `query`，优先读取瞬时场景，再读取宏观场景。空窗返回 `empty_window`，不会触发人设抽取或生成。默认模式的当前态查询只有命中瞬时场景时保证零调用。结构化 `timeline_transition` 同时传入非空 `location` 与 `action` 也保证零调用。只填一项、类型错误或字段为空时，即便同时提供 `directive` 也会拒绝，避免触发额外的模型调用或写入。
+## 读取返回值
 
-`timeline_resolve` 只接受 `allow_generate`、`read_only` 和 `read_only_fast`。非法输入返回 `INVALID_INPUT`。依赖不可用时可能返回 `empty_window`，开启 `trace` 可查看 `INTERNAL_DEGRADED`。写入计数分别记录尝试与确认，调用方只应把确认成功的事件视为已新增。
+工具结果在 `details` 和 `content[0].text` 的 JSON 中提供。解析后先检查 `ok`，再读 `result.consumption`。不要依赖 `episodes[0]`、提示词标签或诊断文本。
 
-- 当 `Stella-Selfie` 针对 Sparse 自拍请求调用 `timeline_resolve({ query: "现在" })` 或 `mode: "read_only_fast"`，且存在未过期的活跃瞬时事件时：
-  - **0 次 LLM 调用**，从 `openKeyedStoreV2` 返回完整 `result.consumption`。
-- v3.0 在 `TimelineEventV3` 中**原生持久化**了视觉字段（包括聊天结束后 `agent_end` 异步沉淀的细节），不再仅靠临时正则推导：
-  - `consumption.selfie_ready`：`location`（含城市锚点）、`activity`、`emotion`、`appearance`、`time_of_day`、`summary`
-  - `consumption.scene`：除基础字段外，稳定提供 `city`、`calendar_date`、`local_timestamp`、`timezone`、`activity_mode`、`continuity_relation`、`environment_mood`、`social_context`、`appearance_change_expected`、`appearance_change_reason`、`location_props`、`lighting_hint`、`framing_hint`、`estimated_duration_minutes`、`event_id`、`parent_event_tag`、`parent_event_phase`、`parent_event_progress`
-  - `consumption.fact`：`status`（`present` | `empty`）、`source_type`（`canon` | `generated` | `none`）、`timestamp`、`summary`、`confidence`、`continuity`
+```js
+function currentScene(payload) {
+  if (!payload.ok) throw new Error(payload.error?.code ?? "timeline_error")
+  const view = payload.result?.consumption
+  if (view?.fact?.status !== "present") return null
+  return view.scene ?? null
+}
+```
 
-### 1.2 空窗与错误降级语义
-- `empty_window` 时仅返回 `query` 与 `fact`（`status: "empty"`），不含 `scene` / `selfie_ready`，下游应解释为“记不太清”或回退默认自拍规则。
-- 除空 `query` 返回 `ok: false`（`INVALID_INPUT`）外，内部异常统一降级为 `ok: true` + `empty_window`。
+| 字段 | 读法 |
+| --- | --- |
+| `schema_version`、`document_type` | 消费视图为 `1.0`、`timeline.consumption` |
+| `query` | 查看 `preset` 和 `resolution_mode`，按需读 `semantic_target`、`collection_scope` 与 `time_interpretation` |
+| `fact` | 先查 `status`（`present` 或 `empty`）和 `source_type`。有记录时还可读 `timestamp`、`summary`、`confidence`、`continuity` |
+| `scene` | 详情包括 `location`、`activity`、`emotion_primary`、`appearance`、`time_of_day` 和 `summary` |
+| `selfie_ready` | 给视觉工具的简短组合，包含 `location`、`activity`、`emotion`、`appearance`、`time_of_day` 和 `summary` |
 
-### 1.3 `before_prompt_build` 意图分层紧凑注入
-`before_prompt_build` 按用户意图分层注入（严格零 LLM）：
-- 普通打招呼或与时间/场景/穿搭/自拍无关的轮次：仅在 `prependSystemContext` 注入静默背景原则与紧凑 `[TIMELINE_SILENT_BACKGROUND]`（避免过度主动报备场景）。
-- 涉及时间、近况、穿搭、自拍或状态切换的轮次：在 `prependContext` 注入完整 `[TIMELINE_V3_CONTEXT]`，其中包含 `[TIMELINE_ACTIVE_SCENE]` 紧凑视觉锚点（含 `event_id`、`location`、`activity`、`appearance`、`emotion`、`time_of_day`、`lighting`、`framing`、`props`、`parent_event`）。`Stella-Selfie v2.1+` 可直接复用该锚点实现零工具直出。
+**解释来源。** `generated` 表示本次刚补出的事件，`canon` 表示本次复用了已有记录，`none` 表示空结果。过去生成并保存的事件在下次复用时也可标为 `canon`，不能据此推断用户参与过。
 
-### 1.4 宏观事件细化（`estimated_duration_minutes > 120`）
-- 长时间持续事件（搬家、旅行等）在 7 天回溯窗口内保持活跃。
-- 细化阶段通过 `parent_event_tag` 精确引用父事件的 `event_id`，并携带 `parent_event_phase` 与 `parent_event_progress`（`0.0–1.0`）。
-- 防递归守卫：已带 `parent_event_tag` 的细化阶段绝不会被二次细化；父事件过期后不再作为父背景。
+### 空结果和错误
 
----
+- `resolution_summary.mode = empty_window` 时，`fact.status` 为 `empty`，不返回 `scene` 或 `selfie_ready`。保留不确定性，不要自动换成可以生成的模式。
+- 非法查询、参数类型或模式可返回 `ok: false` 和 `INVALID_INPUT`。修正输入后重试。
+- 内部依赖异常可能降级为 `ok: true` 的空结果。请求使用 `trace: true` 时，可在跟踪信息中区分 `INTERNAL_DEGRADED`。不要把空结果当作事件确实没有发生的证明。
+- 在 `resolution_summary` 中分别查看 `writes_attempted`、`writes_succeeded` 和 `llm_calls`。只有确认写入才算新增。`already_present` 表示复用已存记录。
 
-## 2. 面向 `Zhuang-Yan` 的双向联动协议
+## 什么时候直接使用已有上下文
 
-### 2.1 正向（Zhuang-Yan → Her）
-- **Tier 1（优先）**：Her 零 LLM 解析 `Zhuang-Yan v2.0` 原子导出的 `persona/PERSONA_PROFILE.md` → `PersonaContractV1`（含 `home_city`、`occupation_style`、`world_rhythm_constraints`、外观/场景/亲密偏好等扩展字段），按文件 `(ino, mtimeNs, ctimeNs, size)` 内存缓存，文件更新后下轮刷新。托管资料损坏时使用默认值，不会因此发送旧版资料给模型。
-- **建档冷启动（`after_tool_call` / `persona_lifecycle_v2`）**：Her 监听 `persona_commit_initialization` 与 `persona_rebuild_managed_profile`，收到 `lifecycle_event` 后清除本地 profile 缓存，`rebuilt` 时截断旧活跃事件，并零 LLM 按角色 `home_timezone`、`base_environment` 与 `default_home_style` 写入首条初始活跃时间线事件。
-- **Tier 2（老工作区兜底）**：缺失 `PERSONA_PROFILE.md` 时降级读取 `SOUL.md` / `MEMORY.md` / `IDENTITY.md`，通过 `api.runtime.llm.complete` 抽取并缓存到 `openKeyedStoreV2`（`timeline-persona-cache-v3`）。
+“你好”或一般任务只需回答当前问题。Her 在 `prependSystemContext` 中提供简短指引，有活动时可附 `[TIMELINE_SILENT_BACKGROUND]`。不要主动报备地点、衣服或灯光。
 
-### 2.2 反向（Her → Zhuang-Yan：OpenClaw 原生 `after_tool_call` 钩子）
-OpenClaw `2026.12.21` 仅允许 bundled / trusted official 插件调用 `api.runtime.gateway.request`，第三方插件间演化统一采用 OpenClaw 原生 Typed Hook `after_tool_call`（`matcher: ["timeline_transition"]`），支持 6 个封闭演化域（完整定义见 [Stella 三件套协同契约 v2](./tri-component-contract-v2.md)）：
-- `relocation`：`{ type: "relocation", city, country?, timezone? }`
-- `career_change`：`{ type: "career_change", occupation_style }`
-- `durable_rhythm_change`：`{ type: "durable_rhythm_change", windows }`（允许 8 个活动键：`sleep` / `breakfast` / `lunch` / `dinner` / `work_or_study` / `exercise` / `errands` / `nightlife`）
-- `appearance_style_shift`：`{ type: "appearance_style_shift", default_home_style?, default_outing_style?, default_exercise_style?, aesthetic_bias?, style_constraints_add?, style_constraints_remove? }`
-- `living_environment_change`：`{ type: "living_environment_change", base_environment?, common_zones_add?, common_zones_remove?, plausible_locations_add? }`
-- `durable_habit_change`：`{ type: "durable_habit_change", long_term_habits_add?, long_term_habits_remove?, durable_commitments_add?, important_non_temporal_facts_add?, plausible_activities_add? }`
+问及时间、近况、场景、穿着、自拍或切换时，`prependContext` 可附 `[TIMELINE_V3_CONTEXT]`。有活跃短时场景时，才会生成包含场景 ID、地点、活动、外观和光线等细节的 `[TIMELINE_ACTIVE_SCENE]`。近期窗口默认 72 小时，[可配置](architecture.md#运行配置)。已足够回答时不必再调用工具。
 
-执行顺序（零磁盘邮箱、零轮询、零 `.timeline-effects/` 临时文件、零额外 LLM 调用）：
-1. Her 的 `timeline_transition` 先将新事件原子写入 `openKeyedStoreV2` 并截断被中断的旧活跃事件，清除本地 profile memo。
-2. Her 在工具返回 JSON 中带出标准化载荷 `transition.persona_effect`（`protocol: "after_tool_call_v2"`、`transition_event_id`、`patch`、`patch_digest`、`workspace_dir`、`agent_id`）。
-3. OpenClaw 宿主在工具返回后自动触发 `Zhuang-Yan` 的 `after_tool_call` 监听器；`Zhuang-Yan` 校验 patch 合法性与 `patch_digest` 后，在工作区串行队列中通过单次 CAS（`applyDirectEffectAndSync`）原子提交演化，递增 `revision` 并同步导出 `persona/PERSONA_PROFILE.md` 与 `IDENTITY.md`。
+## 视觉消费者怎样取值
+
+先看 `selfie_ready`。需要更细的构图时再按需读取 `scene` 的可选字段。
+
+| 用途 | 可选字段 |
+| --- | --- |
+| 时间与地点 | `event_id`、`city`、`calendar_date`、`local_timestamp`、`timezone`、`estimated_duration_minutes` |
+| 连贯性 | `activity_mode`、`continuity_relation`、`appearance_change_expected`、`appearance_change_reason` |
+| 画面 | `emotion_secondary`、`environment_mood`、`social_context`、`location_props`、`lighting_hint`、`framing_hint` |
+| 长事件中的一段 | `parent_event_tag`、`parent_event_phase`、`parent_event_progress` |
+
+部分画面提示可以从场景推导。城市缺失时可参考档案所在城市。把这些值当成构图参考，不能用来确定用户位置。Her 不会在建档时自动生成或写入头像。
+
+## 一场旅行为什么可以包含多段活动
+
+没有父事件、预计时长严格超过阈值（默认 120 分钟）的记录属于持续事件。系统默认向前查 7 天内仍在进行的事件，近期窗口更长时会扩大扫描范围。是否仍在进行取决于开始、预计时长和实际结束时间。
+
+只读快查可能返回整段旅行。允许生成时，可将“正在车站等车”作为当前阶段。`parent_event_tag` 必须对应当前活跃的父事件 ID。`parent_event_phase` 描述阶段，`parent_event_progress` 范围为 0 到 1。已带父标记的阶段不再递归拆分。
+
+## 明确切换场景
+
+用户明确要求改变正在做的事时才使用 `timeline_transition`。例如“陪我散步半小时”。以下是工具输入。在隔离工作区试用，避免中断正在进行的真实场景。
+
+```json
+{
+  "location": "河边步道",
+  "action": "沿河散步",
+  "activityMode": "leisure",
+  "estimatedDurationMinutes": 30,
+  "mode": "interrupt"
+}
+```
+
+结构化输入同时给出非空的 `location` 和 `action`，无需模型规划。只填一个、留空或类型错误都将拒绝，即使另有 `directive`。若只有自然语言指令，可传 `{"directive":"陪我散步半小时"}`，由模型规划并交给程序校验。
+
+- `interrupt` 中断原场景。`append` 追加场景。省略 `mode` 时，有活跃短时场景则中断，否则追加。
+- `insert_micro_task` 在当前持续事件中插入短时活动，没有活跃父事件时拒绝。
+- 核对 `ok` 和 `transition.event_id` 后再描述变化。只有用户已经确认的长期变化才考虑[六种人物补丁](tri-component-contract-v2.md#六类允许的补丁)。一次散步无需修改长期习惯。
+
+## 用一次散步验证读写
+
+沿用上面的散步示例。在一份空时间线中，假设上海时间 14:20 开始散步，期间没有其他活动写入。
+
+| 时刻 | 操作 | 预期结果 |
+| --- | --- | --- |
+| 14:19 | 用 `read_only_fast` 查当前场景 | `fact.status` 为 `empty`，没有 `scene` |
+| 14:20 | 提交上面的 `timeline_transition` | `ok: true`，取得 `transition.event_id`。工具内部的 `llm_calls` 为 0 |
+| 14:35 | 再用 `read_only_fast` 查询 | `scene.event_id` 与提交的 ID 一致，地点是河边步道，活动是沿河散步 |
+| 15:05 | 散步已结束，再次快查 | 恢复为空。若要查刚才的散步，改用带有问题的 `read_only` |
+
+14:35 的读取结果节选如下。下列字段在工具结果的 `result.consumption` 内，写入时的 `action` 到这里叫 `activity`。
+
+```json
+{
+  "fact": { "status": "present", "source_type": "canon" },
+  "scene": {
+    "location": "河边步道",
+    "activity": "沿河散步",
+    "estimated_duration_minutes": 30
+  }
+}
+```
+
+三次快查都不会调用模型或新增记录。由对话模型决定是否调用工具的成本另计。以上步骤无需庄颜、问候任务或视觉工具。

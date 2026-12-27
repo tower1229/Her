@@ -33,6 +33,7 @@ describe('local sync uses the packed allowlist and preserves operator files', ()
     for (const name of [
       marker, script, 'scripts/local-sync-files.mjs', 'scripts/plugin-package.mjs', 'scripts/workspace-config.mjs',
       'scripts/setup-openclaw-workspace.mjs', 'scripts/proactive-automation.mjs', 'scripts/legacy-engagement.cjs',
+      'scripts/proactive-target.cjs',
     ]) fs.copyFileSync(path.join(project, name), path.join(repo, name));
     const { version } = JSON.parse(fs.readFileSync(path.join(repo, marker), 'utf8'));
     write(path.join(repo, 'package.json'), JSON.stringify({ name: pluginId, version, files: ['dist', marker, 'skills'] }));

@@ -82,13 +82,13 @@
             "type": "integer",
             "minimum": 1,
             "default": 7,
-            "description": "Minimum idle time before a proactive greeting may be considered."
+            "description": "Base idle time in hours before the contact-distance multiplier, with a four-hour floor."
           },
           "minHoursBetweenCheckins": {
             "type": "integer",
             "minimum": 1,
             "default": 24,
-            "description": "Hard throttle between successful proactive greetings."
+            "description": "Base interval in hours between successful proactive greetings, scaled once by contact distance."
           },
           "unansweredPenaltyThreshold": {
             "type": "integer",
@@ -111,7 +111,7 @@
           "singleUserGuard": {
             "type": "boolean",
             "default": true,
-            "description": "Block proactive greeting sends when the workspace appears to serve multiple contacts."
+            "description": "Compatibility setting. Conflicting contacts always block private greeting checks, even when this is false."
           },
           "activeHoursStart": {
             "type": "string",
@@ -128,7 +128,7 @@
           "userTimezone": {
             "type": "string",
             "minLength": 1,
-            "description": "Optional IANA timezone override for daytime window evaluation."
+            "description": "Recipient IANA timezone for active hours and local-day contact pauses. Takes precedence over agents.defaults.userTimezone."
           }
         },
         "additionalProperties": false

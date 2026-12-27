@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import { computeFingerprint } from '../lib/fingerprint';
 import { formatDate, formatTimestampInTimeZone, parseTimestampParts } from '../lib/time-utils';
@@ -59,11 +59,13 @@ export function extractPersonaLifecycleEvent(result: unknown): PersonaLifecycleE
   } else if (result.ok === true && isPlainRecord(result.lifecycle_event)) {
     payload = result;
   }
-  if (!payload || payload.ok === false) return null;
+  if (payload?.ok !== true) return null;
   const lifecycle = payload.lifecycle_event;
   if (!isPlainRecord(lifecycle)) return null;
   if (lifecycle.protocol !== PERSONA_LIFECYCLE_PROTOCOL) return null;
   if (lifecycle.action !== 'initialized' && lifecycle.action !== 'rebuilt') return null;
+  if (lifecycle.revision !== undefined && (typeof lifecycle.revision !== 'number' ||
+      !Number.isSafeInteger(lifecycle.revision) || lifecycle.revision < 1)) return null;
 
   return {
     protocol: PERSONA_LIFECYCLE_PROTOCOL,
@@ -121,7 +123,7 @@ function chooseInitialSceneForHour(
 }
 
 export async function handlePersonaLifecycleAfterToolCall(deps: {
-  event: { toolName: string; result?: unknown; error?: string };
+  event: { toolName: string; result?: unknown; error?: string; toolCallId?: string };
   workspaceDir: string;
   agentId?: string;
   eventStore: TimelineEventStore;
@@ -135,6 +137,10 @@ export async function handlePersonaLifecycleAfterToolCall(deps: {
     return { handled: false, reason: 'no_lifecycle_event' };
   }
 
+  const [initialize, rebuild] = PERSONA_LIFECYCLE_TOOL_NAMES;
+  if (deps.event.toolName !== (lifecycle.action === 'initialized' ? initialize : rebuild)) {
+    return { handled: false, reason: 'tool_mismatch' };
+  }
   if ((lifecycle.workspace_dir && path.resolve(lifecycle.workspace_dir) !== path.resolve(deps.workspaceDir)) ||
       (lifecycle.agent_id && lifecycle.agent_id !== (deps.agentId ?? 'main'))) {
     return { handled: false, reason: 'scope_mismatch' };
@@ -153,7 +159,12 @@ export async function handlePersonaLifecycleAfterToolCall(deps: {
   const city = lifecycle.home_city || contract.identity.home_city;
   const appearance = lifecycle.default_home_style || contract.appearance.default_home_style || '舒适日常居家服';
   const scene = chooseInitialSceneForHour(hour, contract.rhythm);
-  const eventId = 'evt-init-' + randomUUID();
+  // A retried hook may run after reload or at another local time. Reuse the
+  // durable event index, including the action and revision within this scope.
+  const identity = lifecycle.revision ?? readStr(deps.event.toolCallId);
+  const eventId = 'evt-init-' + (identity === undefined ? randomUUID() : createHash('sha256')
+    .update(JSON.stringify([deps.agentId ?? 'main', path.resolve(deps.workspaceDir), lifecycle.action, identity]))
+    .digest('hex').slice(0, 32));
 
   const initialEvent: TimelineEventV3 = {
     schema_version: '3.0',
@@ -174,9 +185,10 @@ export async function handlePersonaLifecycleAfterToolCall(deps: {
     fingerprint: computeFingerprint({ timestamp: now, location, action: scene.action }),
   };
 
-  const { truncatedEventId } = await deps.eventStore.commitScene(
-    initialEvent, lifecycle.action === 'rebuilt' ? 'rebuild' : 'append', now,
+  const { written, truncatedEventId } = await deps.eventStore.commitScene(
+    initialEvent, lifecycle.action === 'rebuilt' ? 'rebuild' : 'initialize', now,
   );
+  if (!written) return { handled: false, reason: 'duplicate_lifecycle_event', eventId };
   return {
     handled: true,
     reason: `seeded_initial_scene_${lifecycle.action}`,

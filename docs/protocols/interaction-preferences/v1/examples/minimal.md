@@ -1,0 +1,2 @@
+- Support reception mode:
+  - closeness_preference: reserved

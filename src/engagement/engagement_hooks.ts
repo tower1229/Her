@@ -1,4 +1,7 @@
 import { legacyFingerprint } from './legacy_migration';
+import { extendPause, isPaused, isQuoted, mentionsToday, requestedPause } from './contact_pause';
+import { buildContactFingerprint, configuredOwnerFingerprint, isPrivateInbound } from './contact_scope';
+import { effectiveCloseness, type PreferenceBlock } from './interaction_preferences';
 import type { TimelineEventV3 } from '../lib/types';
 import type { PersonaContractV1 } from '../persona/persona_contract';
 import {
@@ -12,23 +15,35 @@ import {
 } from './engagement_state';
 import { shouldSendProactiveGreeting, toDecisionSummary } from './should_send_proactive_greeting';
 
-export interface TypedMessageReceivedEvent {
+interface IncomingFacts {
+  isGroup?: boolean;
+  senderIsOwner?: boolean;
+  sessionKey?: string;
+  senderId?: string;
+  messageId?: string;
+  replyToIsQuote?: boolean;
+  replyToId?: string;
+  replyToIdFull?: string;
+  replyToSender?: string;
+  replyToBody?: string;
+}
+
+export interface TypedMessageReceivedEvent extends IncomingFacts {
   from?: string;
+  threadId?: string | number;
   content?: string;
   body?: string;
   bodyForAgent?: string;
   transcript?: string;
   timestamp?: number;
-  messageId?: string;
   metadata?: Record<string, unknown>;
 }
 
-export interface TypedMessageHookContext {
+export interface TypedMessageHookContext extends IncomingFacts {
+  runId?: string;
   channelId?: string;
   accountId?: string;
   conversationId?: string;
-  sessionKey?: string;
-  senderId?: string;
   senderUsername?: string;
 }
 
@@ -51,6 +66,7 @@ export interface HeartbeatContributionContext {
   channelId?: string;
   accountId?: string;
   chatId?: string;
+  targetFingerprint?: string;
 }
 
 export interface EngagementHookDeps {
@@ -60,6 +76,7 @@ export interface EngagementHookDeps {
   hostConfig?: unknown;
   now?: () => Date;
   onUnavailable?: () => void;
+  readPreferences?: () => PreferenceBlock;
   activeTimelineEvent?: () => Promise<TimelineEventV3 | null>;
   personaContract?: () => Promise<PersonaContractV1 | null>;
 }
@@ -101,11 +118,7 @@ function inferInboundText(event: TypedMessageReceivedEvent): string {
   return normalizeText(event.bodyForAgent || event.body || event.content);
 }
 
-export function buildContactFingerprint(event: TypedMessageReceivedEvent, ctx?: TypedMessageHookContext): string | null {
-  const id = (event.from || ctx?.senderId || ctx?.senderUsername || '').trim().toLowerCase();
-  if (!id) return null;
-  return hashDedupeKey(['contact', id]);
-}
+export { buildContactFingerprint } from './contact_scope';
 
 function clearPending(state: EngagementStateV3): EngagementStateV3 {
   return {
@@ -135,24 +148,29 @@ function matchesPending(state: EngagementStateV3, event: TypedMessageSentEvent, 
   if (event.sessionKey && ctx.sessionKey && event.sessionKey !== ctx.sessionKey) return false;
   const session = event.sessionKey || ctx.sessionKey;
   if (state.pending_proactive_session_key && session !== state.pending_proactive_session_key) return false;
-  if (state.pending_proactive_run_id && event.runId !== state.pending_proactive_run_id) return false;
+  if (event.runId && ctx.runId && event.runId !== ctx.runId) return false;
+  if (state.pending_proactive_run_id && (event.runId || ctx.runId) !== state.pending_proactive_run_id) return false;
   if (state.pending_proactive_channel_id && ctx.channelId !== state.pending_proactive_channel_id) return false;
   if (state.pending_proactive_account_id && ctx.accountId !== state.pending_proactive_account_id) return false;
-  if (state.pending_proactive_target) return event.to === state.pending_proactive_target;
+  if (state.pending_proactive_target && event.to !== state.pending_proactive_target) return false;
   const primary = state.primary_contact_fingerprint;
-  return !primary || buildContactFingerprint({ from: event.to }) === primary ||
-    Boolean(event.to && legacyFingerprint(event.to) === primary);
+  if (!primary) return Boolean(state.pending_proactive_target);
+  if (!event.to?.trim()) return false;
+  return buildContactFingerprint({ from: event.to }, ctx) === primary ||
+    buildContactFingerprint({ from: event.to }) === primary ||
+    legacyFingerprint(event.to) === primary;
 }
 
 function markContactScope(
   state: EngagementStateV3,
   fingerprint: string | null,
-  singleUserGuard: boolean,
   oldFingerprint: string | null,
+  previousUnscoped: string | null,
 ): EngagementStateV3 {
-  if (!singleUserGuard || !fingerprint || state.contact_scope_status === 'conflict') return state;
+  // A disabled legacy guard cannot establish a private audience.
+  if (!fingerprint || state.contact_scope_status === 'conflict') return state;
   const primary = state.primary_contact_fingerprint;
-  if (primary && primary !== fingerprint && primary !== oldFingerprint) {
+  if (primary && primary !== fingerprint && primary !== oldFingerprint && primary !== previousUnscoped) {
     return { ...state, contact_scope_status: 'conflict' };
   }
   return {
@@ -167,23 +185,34 @@ export async function handleTypedMessageReceived(
   deps: EngagementHookDeps,
 ): Promise<EngagementStateV3> {
   const config = resolveProactiveGreetingConfig(deps.pluginConfig, deps.hostConfig);
-  const now = deps.now ? deps.now() : (typeof event.timestamp === 'number' ? new Date(event.timestamp) : new Date());
+  const received = deps.now?.() ?? new Date();
+  const sent = event.timestamp;
+  const dated = typeof sent === 'number' && Number.isSafeInteger(sent) && sent > 0 && sent <= received.getTime();
+  const now = dated ? new Date(sent) : received;
   const inboundText = inferInboundText(event);
+  const text = (event.content ?? event.body ?? event.bodyForAgent ?? event.transcript ?? '').trim();
+  const quoted = isQuoted(event, ctx);
+  const messageId = event.messageId?.trim() || ctx.messageId?.trim();
   const fingerprint = buildContactFingerprint(event, ctx);
+  const host = deps.hostConfig as { commands?: { ownerAllowFrom?: (string | number)[] } } | undefined;
+  const owners = host?.commands?.ownerAllowFrom;
+  const direct = dated && messageId && !quoted && isPrivateInbound(event, ctx) &&
+    (!owners?.length || fingerprint === configuredOwnerFingerprint(owners));
   const dedupeKey = hashDedupeKey([
     ctx.channelId, ctx.accountId, ctx.conversationId, fingerprint,
-    event.messageId?.trim() || [event.timestamp, inboundText],
+    messageId || [event.timestamp, inboundText],
   ]);
   const identity = event.from || ctx.senderId || ctx.senderUsername;
   const oldFingerprint = identity ? legacyFingerprint(identity) : null;
+  const previousUnscoped = buildContactFingerprint({ from: identity });
 
   return deps.store.update(deps.workspaceDir, config.userTimezone, (current) => {
-    const normalized = expirePendingIfNeeded(current, now, config.pendingSendTimeoutMinutes);
+    const normalized = expirePendingIfNeeded(current, received, config.pendingSendTimeoutMinutes);
     if (normalized.recent_inbound_dedupe_keys.includes(dedupeKey)) {
       return normalized;
     }
 
-    let next = markContactScope(normalized, fingerprint, config.singleUserGuard, oldFingerprint);
+    let next = markContactScope(normalized, fingerprint, oldFingerprint, previousUnscoped);
     next = {
       ...next,
       proactive_greeting_enabled: config.enabled,
@@ -194,16 +223,40 @@ export async function handleTypedMessageReceived(
 
     if (!inboundText) return next;
 
-    const isNew = !next.last_user_message_at || Date.parse(next.last_user_message_at) <= now.getTime();
+    const previous = next.last_user_message_at ? Date.parse(next.last_user_message_at) : -Infinity;
+    const isNew = now.getTime() >= previous;
     if (isNew) {
-      next = { ...next, last_user_message_at: now.toISOString(), unanswered_proactive_count: 0 };
+      const answered = !next.last_proactive_checkin_at || now.getTime() >= Date.parse(next.last_proactive_checkin_at);
+      next = {
+        ...next, last_user_message_at: now.toISOString(),
+        unanswered_proactive_count: answered ? 0 : next.unanswered_proactive_count,
+      };
     }
 
-    if (OPT_OUT_PATTERNS.some((p) => p.test(inboundText))) {
+    const sameContact = fingerprint && next.contact_scope_status === 'single' && next.primary_contact_fingerprint === fingerprint;
+    const pause = direct && sameContact && isNew
+      ? requestedPause(text, now.getTime(), received.getTime(), config.confirmedUserTimezone)
+      : undefined;
+    if (pause) {
+      next = { ...next, contact_pause: extendPause(next.contact_pause, pause) };
+      if (pause.kind === 'until_confirmed') {
+        return withLastError(next, {
+          code: 'contact_timezone_unconfirmed',
+          message: 'Check the recipient timezone. An explicit request is required to resume contact.',
+        }, now);
+      }
+      return next;
+    }
+
+    // A malformed, stale or quoted "today" request must never fall through to
+    // the broader permanent opt-out matcher. Only literal consent can resume.
+    if (quoted || mentionsToday(inboundText)) return next;
+    if (OPT_OUT_PATTERNS.some(pattern => pattern.test(inboundText))) {
       next = { ...next, proactive_opt_out: true };
-    } else if (isNew && fingerprint && next.contact_scope_status !== 'conflict' &&
-               OPT_IN_PATTERNS.some((p) => p.test(inboundText))) {
-      next = { ...next, proactive_opt_out: false };
+    } else if (sameContact && direct && now.getTime() > previous &&
+               OPT_IN_PATTERNS.some(pattern => pattern.test(text))) {
+      delete next.contact_pause;
+      next.proactive_opt_out = false;
     }
     return next;
   });
@@ -276,15 +329,61 @@ export async function prepareProactiveHeartbeatContribution(
   }
 }
 
+function unverifiedTarget(state: EngagementStateV3, ctx: HeartbeatContributionContext): string | undefined {
+  if (state.legacy_migration === 'blocked') return 'migration_blocked';
+  if (state.contact_scope_status === 'conflict') return 'multi_contact_workspace';
+  if (!state.last_user_message_at) return 'missing_last_user_message';
+  const expected = ctx.targetFingerprint ?? buildContactFingerprint({ from: ctx.chatId }, ctx);
+  if (state.contact_scope_status !== 'single' || !expected || expected !== state.primary_contact_fingerprint) {
+    return 'scope_unavailable';
+  }
+  return undefined;
+}
+
+const DISTANCE = {
+  reserved: 'Give space. No question or invitation.',
+  respectful: 'Leave any response entirely optional.',
+  proactive: 'At most one gentle invitation, easily declined.',
+};
+
+const EXPRESSION = {
+  low: 'Show care through a concrete detail, with understated wording.',
+  medium: 'Express care naturally, balancing words with a concrete detail.',
+  high: 'Express care plainly and directly as a wish for them, without assuming how they feel.',
+};
+
+const INTENSITY = {
+  low: 'Stay calm and understated even if the scene is exciting. No exclamations or amplified feelings.',
+  medium: 'Keep emotional emphasis moderate at most.',
+  high: 'Natural emotional emphasis is welcome but optional. Never exaggerate.',
+};
+
 async function evaluateGreeting(hbCtx: HeartbeatContributionContext, deps: EngagementHookDeps) {
   const config = resolveProactiveGreetingConfig(deps.pluginConfig, deps.hostConfig);
   if (!config.enabled) return undefined;
   const now = deps.now ? deps.now() : new Date();
-  const [activeEvent, persona] = await Promise.all([deps.activeTimelineEvent?.(), deps.personaContract?.()]);
+  let block: PreferenceBlock | undefined;
+  let restricted = false;
+  if (deps.readPreferences) {
+    const before = await deps.store.load(deps.workspaceDir, config.userTimezone);
+    const denied = unverifiedTarget(before, hbCtx);
+    if (denied) return declineGreeting(denied);
+    restricted = before.proactive_opt_out || isPaused(before.contact_pause, now);
+    if (!restricted) block = deps.readPreferences();
+  }
+  const [activeEvent, persona] = restricted ? [null, null] :
+    await Promise.all([deps.activeTimelineEvent?.(), deps.personaContract?.()]);
+  const closeness = effectiveCloseness(block, persona?.soul.closeness_preference);
+  const { expressiveness, emotional_intensity_tolerance: intensity } = block?.preferences ?? {};
 
   const committed = await deps.store.update(deps.workspaceDir, config.userTimezone, (current) => {
+    // A second contact may have arrived while reading the scene or USER.md.
+    if (deps.readPreferences && unverifiedTarget(current, hbCtx)) throw new Error('Greeting target changed');
     const normalized = expirePendingIfNeeded(current, now, config.pendingSendTimeoutMinutes);
-    const decision = shouldSendProactiveGreeting(normalized, now, config, activeEvent ?? null, persona ?? null);
+    const decision = shouldSendProactiveGreeting(normalized, now, config, activeEvent, persona, closeness);
+    // If a user resumed while a blocked check was in progress, leave the
+    // next eligible turn to read fresh preferences. Never send on resume.
+    if (restricted && decision.ok) throw new Error('Greeting restriction changed');
     const base: EngagementStateV3 = {
       ...normalized,
       proactive_greeting_enabled: config.enabled,
@@ -314,7 +413,7 @@ async function evaluateGreeting(hbCtx: HeartbeatContributionContext, deps: Engag
     ? `Current lived scene cue: you are at "${activeEvent.location}" (${activeEvent.action}, mood: ${activeEvent.emotion_primary}). You may lightly weave this atmosphere into the greeting naturally.`
     : '';
   const personaCue = persona?.soul.emotional_style
-    ? `Persona tone anchor: ${persona.soul.emotional_style}${persona.soul.closeness_preference ? ` (closeness: ${persona.soul.closeness_preference})` : ''}.`
+    ? `Persona tone anchor: ${persona.soul.emotional_style}.`
     : '';
   const hour = Number((decision.local_time || '').split(':')[0]);
   const rhythmBias = !persona
@@ -336,13 +435,18 @@ async function evaluateGreeting(hbCtx: HeartbeatContributionContext, deps: Engag
   return {
     prependContext: [
       'Proactive greeting preflight: send is ALLOWED for this automation turn.',
-      'Send exactly ONE short, warm, low-pressure proactive greeting now.',
+      'Send exactly ONE short, warm, low-pressure proactive greeting now. Use at most two short sentences.',
+      'Speak from your own scene. Never invent the recipient’s traits, schedule, feelings or shared history.',
+      'Do not mention automation, timers, idle thresholds, or internal checks.',
+      'Do not ask multiple questions and do not send follow-up messages.',
+      `Contact (closeness: ${closeness}). ${DISTANCE[closeness]}`,
+      expressiveness && EXPRESSION[expressiveness],
+      intensity && INTENSITY[intensity],
+      'Scene, tone and habits are optional background. Keep them within these limits.',
       sceneCue,
       personaCue,
       rhythmCue,
       habitCue,
-      'Do not mention automation, timers, idle thresholds, or internal checks.',
-      'Do not ask multiple questions and do not send follow-up messages.',
     ]
       .filter(Boolean)
       .join('\n'),

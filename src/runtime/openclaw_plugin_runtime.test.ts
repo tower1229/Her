@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import type { OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
 import { PERSONA_CACHE_NAMESPACE } from '../persona/extract_legacy_persona_contract';
+import type { EngagementStateV3 } from '../engagement/engagement_state';
 
 jest.mock('openclaw/plugin-sdk/core', () => ({
   definePluginEntry: <T>(entry: T) => entry,
@@ -139,17 +140,131 @@ describe('openclaw_plugin_runtime v3 (TC-07.5 / TC-12.1)', () => {
       const received = mock.hook('message_received');
       await expect(received({ sessionKey: 'agent:alice:main', content: 'opt out' }, { sessionKey: 'agent:bob:main' }))
         .rejects.toThrow('Conflicting');
-      await received({ sessionKey: 'agent:alice:main', from: 'owner', content: '不要主动联系我' }, {});
+      await received({ sessionKey: 'agent:alice:main', from: 'owner', content: '不要主动联系我' }, {
+        channelId: 'test', conversationId: 'owner', senderId: 'owner',
+      });
       const preflight = mock.hook('heartbeat_prompt_contribution');
       const conflict = await preflight({ agentId: 'alice' }, { sessionKey: 'agent:bob:main' });
       expect(conflict).toMatchObject({ prependContext: expect.stringContaining('NO_REPLY') });
-      const run = (agentId: string) => preflight({ agentId, sessionKey: 'agent:' + agentId + ':main' }, {});
+      const run = (agentId: string) => {
+        const event = { agentId, sessionKey: 'agent:' + agentId + ':main' };
+        return preflight(event, { ...event, trigger: 'heartbeat', channelId: 'test', chatId: 'owner' });
+      };
       expect(await run('bob')).toBeUndefined();
       expect(await run('alice')).toEqual({ prependContext: expect.stringContaining('opted_out') });
       greeting.agentId = 'bob';
       expect(await run('bob')).toEqual({ prependContext: expect.stringContaining('missing_last_user_message') });
       greeting.agentId = '';
       expect(await run('bob')).toBeUndefined();
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('J02/J06/J08/J09/J11 verifies private scope and reloads preferences without revision changes', async () => {
+    const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'her-rt-binding-')));
+    const user = path.join(ws, 'USER.md');
+    const inspect = jest.spyOn(require('node:fs') as typeof fs, 'lstatSync');
+    const reads = () => inspect.mock.calls.filter(([file]) => path.resolve(String(file)) === user).length;
+    jest.useFakeTimers({ now: new Date('2026-12-25T06:00:00Z') });
+    try {
+      const llm = jest.fn();
+      const mock = createMockPluginApi(ws, llm);
+      const greeting = { enabled: false, agentId: 'main', userTimezone: 'Asia/Shanghai' };
+      Object.assign(mock.api.pluginConfig!, { proactiveGreeting: greeting });
+      registerTimelineV3Plugin(mock.api);
+      const received = mock.hook('message_received');
+      const preflight = mock.hook('heartbeat_prompt_contribution');
+      const event = { agentId: 'main', sessionKey: 'agent:main:cron:demo:run:1' };
+      const target = { ...event, channelId: 'test', chatId: 'ann', trigger: 'heartbeat' };
+      const route = { channelId: 'test', conversationId: 'ann', sessionKey: 'agent:main:main', senderId: 'ann' };
+      const msg = { from: 'ann', senderId: 'ann', messageId: 'hello', content: 'hello', timestamp: Date.parse('2026-12-25T00:00:00Z') };
+      const attempt = (patch: object = {}) => preflight(event, { ...target, ...patch });
+      const entries = () => mock.store('timeline-engagement-v3').entries();
+      const last = async () => (await entries())[0]?.value as EngagementStateV3;
+      const snapshot = async () => (await last()).last_decision?.rule_snapshot;
+      const decline = { prependContext: expect.stringContaining('NO_REPLY') };
+
+      for (const bad of [
+        {}, { ...route, sessionKey: 'agent:main:test:group:id' }, { ...route, senderId: 'bob' },
+        { ...route, conversationId: 'channel:room' }, { ...route, workspaceDir: path.join(ws, 'other') },
+        { ...route, isGroup: true }, { ...route, senderIsOwner: false },
+      ]) await received({ ...msg, content: '今天不要主动联系我' }, bad);
+      for (const metadata of [{ isGroup: true }, { guildId: 'guild' }, { isForwarded: true }]) {
+        await received({ ...msg, metadata }, route);
+      }
+      expect(await entries()).toHaveLength(0);
+      await received(msg, route);
+      expect(await attempt()).toBeUndefined();
+      await mock.hook('before_prompt_build')({ prompt: '你现在在做什么？' }, route);
+      await mock.tool('timeline_resolve', route).execute('read', { mode: 'read_only_fast' });
+      await mock.hook('agent_end')({ success: true, messages: [] }, route);
+      greeting.enabled = true;
+      for (const patch of [
+        { trigger: 'user' }, { inputProvenance: { kind: 'inter_session' } }, { turnTainted: true },
+        { chatId: 'bob' }, { chatId: 'group:ann' }, { senderId: 'bob' }, { workspaceDir: path.join(ws, 'other') },
+        { sessionKey: 'agent:main:test:group:room' }, { sessionKey: 'agent:main:main' }, { chatId: undefined },
+      ]) expect(await attempt(patch)).toMatchObject(decline);
+      expect(reads()).toBe(0);
+      expect(await attempt()).toMatchObject(decline);
+      expect(await snapshot()).toMatchObject({ requiredIdleHours: 7, closenessPreference: 'respectful' });
+      expect(reads()).toBe(1);
+
+      fs.mkdirSync(path.join(ws, 'persona'));
+      const profile = path.join(ws, 'persona', 'PERSONA_PROFILE.md');
+      const legacy = '# PERSONA_PROFILE\n## Meta\n- schema_version: 1.0\n## Soul\n- closeness_preference: proactive\n';
+      fs.writeFileSync(profile, legacy);
+      expect(await attempt()).toMatchObject({ prependContext: expect.stringContaining('closeness: proactive') });
+      await mock.hook('message_sent')({
+        to: 'ann', success: false, sessionKey: event.sessionKey, messageId: 'failed',
+      }, { channelId: 'test', sessionKey: event.sessionKey });
+      expect((await last()).pending_proactive_send).toBe(false);
+      const header = '- Support reception mode:\n';
+      for (const field of ['pacing: fast', 'version: 2', 'closeness_preference: bad', 'version: 1\n  - version: 1']) {
+        fs.writeFileSync(user, header + '  - ' + field);
+        expect(await attempt()).toMatchObject(decline);
+        expect(await snapshot()).toMatchObject({ requiredIdleHours: 7, closenessPreference: 'respectful' });
+      }
+      const updated = header + '  - closeness_preference: reserved\n- Notes: PRIVATE_MARKER';
+      fs.writeFileSync(path.join(ws, 'replacement'), updated);
+      fs.renameSync(path.join(ws, 'replacement'), user);
+      expect(await attempt()).toMatchObject(decline);
+      expect(await snapshot()).toMatchObject({ requiredIdleHours: 10.5, requiredMinIntervalHours: 36 });
+      expect(fs.readFileSync(profile, 'utf8')).toBe(legacy);
+      expect(fs.readFileSync(user, 'utf8')).toBe(updated);
+      fs.unlinkSync(user);
+      fs.mkdirSync(user);
+      expect(await attempt()).toMatchObject({ prependContext: expect.stringContaining('state_unavailable') });
+      fs.rmdirSync(user);
+      expect(await attempt()).toMatchObject({ prependContext: expect.stringContaining('closeness: proactive') });
+      expect(JSON.stringify([await entries(), mock.api.logger])).not.toContain('PRIVATE_MARKER');
+      expect(llm).not.toHaveBeenCalled();
+    } finally {
+      inspect.mockRestore();
+      jest.useRealTimers();
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('J05/J13 rejects unknown tool results and seeds a successful revision just once on replay', async () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'her-rt-lifecycle-'));
+    try {
+      const mock = createMockPluginApi(ws, jest.fn());
+      registerTimelineV3Plugin(mock.api);
+      const tool = mock.hook('after_tool_call');
+      const result = { details: { ok: true, lifecycle_event: {
+        protocol: 'persona_lifecycle_v2', action: 'initialized', revision: 1,
+        workspace_dir: ws, agent_id: 'main', base_environment: 'lifecycle-marker',
+      } } };
+      const invoke = (toolName: string) => tool({ toolName, result }, { agentId: 'main', workspaceDir: ws });
+      await invoke('unknown_tool');
+      await invoke('persona_rebuild_managed_profile');
+      expect(await mock.corpus().search({ query: 'lifecycle-marker' })).toEqual([]);
+      const commit = () => invoke('persona_commit_initialization');
+      await Promise.all([commit(), commit()]);
+      await commit();
+      expect(await mock.corpus().search({ query: 'lifecycle-marker' })).toHaveLength(1);
+      expect(mock.api.logger?.warn).not.toHaveBeenCalled();
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
     }
@@ -241,6 +356,29 @@ describe('openclaw_plugin_runtime v3 (TC-07.5 / TC-12.1)', () => {
       // resolveWorkspaceDir normalizes consistently across hooks even without ctx.workspaceDir
       expect(resolveWorkspaceDir(mock.api, {})).toBe(path.resolve(ws));
       expect(resolveWorkspaceDir(mock.api, { workspaceDir: `${ws}${path.sep}.` })).toBe(path.resolve(ws));
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('skips persona runs even in code mode, resumes extraction next turn and redacts errors', async () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'her-rt-turn-'));
+    try {
+      const complete = jest.fn(async () => { throw new Error('429 PRIVATE_PROVIDER_DETAIL'); });
+      const mock = createMockPluginApi(ws, complete);
+      registerTimelineV3Plugin(mock.api);
+      const ctx = { workspaceDir: ws, sessionKey: 'agent:main:chat' };
+      const end = mock.hook('agent_end');
+      const reply = { role: 'assistant', content: '好，继续。' };
+      await mock.hook('after_tool_call')({ toolName: 'persona_interview_advance', runId: 'one' }, ctx);
+      await end({ runId: 'one', success: true, messages: [reply] }, ctx);
+      const nested = { role: 'custom', customType: 'openclaw.nested-tool.v1', details: { toolName: 'persona_rebuild_managed_profile' } };
+      await end({ success: true, messages: [nested, reply] }, ctx);
+      await end({ success: true, messages: [{ role: 'toolResult', toolName: 'persona_commit_initialization' }, reply] }, ctx);
+      expect(complete).not.toHaveBeenCalled();
+      await end({ success: true, messages: [nested, { role: 'user', content: '今天呢？' }, reply] }, ctx);
+      expect(complete).toHaveBeenCalledTimes(1);
+      expect(mock.api.logger.warn).toHaveBeenCalledWith('Timeline background extraction failed: rate_limit');
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
     }

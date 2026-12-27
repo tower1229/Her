@@ -4,6 +4,7 @@ import type { TimelineEventV3 } from '../lib/types';
 import { TIMELINE_TOOL_NAMES } from '../plugin_metadata';
 import type { TimelineEventStore } from '../storage/timeline_event_store';
 import type { PersonaContractV1 } from '../persona/persona_contract';
+import { PERSONA_LIFECYCLE_TOOL_NAMES } from './persona_lifecycle_hook';
 import { LlmJsonClient } from './llm_json_client';
 
 export interface BackgroundExtractInput {
@@ -44,6 +45,8 @@ const EXTRACTOR_SYSTEM_PROMPT = [
 
 const BACKGROUND_EXTRACTION_MAX_TIMEOUT_MS = 22_000;
 const BACKGROUND_EXTRACTION_MAX_TEXT_CHARS = 1_200;
+export const PERSONA_TURN_TOOLS = ['persona_interview_advance', ...PERSONA_LIFECYCLE_TOOL_NAMES] as const;
+const personaTools = new Set<string>(PERSONA_TURN_TOOLS);
 const TIMELINE_TOOL_NAME_SET = new Set<string>(TIMELINE_TOOL_NAMES);
 
 function truncateForExtraction(text: string): string {
@@ -56,11 +59,15 @@ function isControlOnlyReply(text: string): boolean {
   return normalized === 'HEARTBEAT_OK' || normalized === 'NO_REPLY';
 }
 
-function messageMentionsTimelineTool(msg: unknown): boolean {
+function mentionsTool(msg: unknown, names: ReadonlySet<string>): boolean {
   if (!msg || typeof msg !== 'object') return false;
   const rec = msg as Record<string, unknown>;
+  if (rec.customType === 'openclaw.nested-tool.v1' && rec.details && typeof rec.details === 'object') {
+    const name = (rec.details as { toolName?: unknown }).toolName;
+    if (typeof name === 'string' && names.has(name)) return true;
+  }
   for (const key of ['toolName', 'tool_name', 'name']) {
-    if (typeof rec[key] === 'string' && TIMELINE_TOOL_NAME_SET.has(rec[key] as string)) {
+    if (typeof rec[key] === 'string' && names.has(rec[key] as string)) {
       return true;
     }
   }
@@ -69,7 +76,7 @@ function messageMentionsTimelineTool(msg: unknown): boolean {
       if (!tc || typeof tc !== 'object') continue;
       const fn = (tc as { function?: { name?: unknown }; name?: unknown }).function?.name
         ?? (tc as { name?: unknown }).name;
-      if (typeof fn === 'string' && TIMELINE_TOOL_NAME_SET.has(fn)) return true;
+      if (typeof fn === 'string' && names.has(fn)) return true;
     }
   }
   if (Array.isArray(rec.content)) {
@@ -78,7 +85,7 @@ function messageMentionsTimelineTool(msg: unknown): boolean {
       const p = part as Record<string, unknown>;
       const type = typeof p.type === 'string' ? p.type : '';
       const name = typeof p.name === 'string' ? p.name : (typeof p.toolName === 'string' ? p.toolName : '');
-      if ((type === 'tool_use' || type === 'toolCall' || type === 'tool_result' || type === 'toolResult') && TIMELINE_TOOL_NAME_SET.has(name)) {
+      if ((type === 'tool_use' || type === 'toolCall' || type === 'tool_result' || type === 'toolResult') && names.has(name)) {
         return true;
       }
     }
@@ -92,7 +99,8 @@ function currentTurn(messages: readonly unknown[]) {
   return {
     userText: extractMessageText(messages[userIndex]),
     assistantText: extractMessageText(replies.findLast(message => messageRole(message) === 'assistant')),
-    usedTimelineTool: replies.some(messageMentionsTimelineTool),
+    usedTimelineTool: replies.some(msg => mentionsTool(msg, TIMELINE_TOOL_NAME_SET)),
+    personaTurn: replies.some(msg => mentionsTool(msg, personaTools)),
   };
 }
 
@@ -100,7 +108,8 @@ export async function runBackgroundExtraction(
   input: BackgroundExtractInput,
   deps: BackgroundExtractDeps,
 ): Promise<BackgroundExtractResult> {
-  const { userText, assistantText, usedTimelineTool } = currentTurn(input.messages);
+  const { userText, assistantText, usedTimelineTool, personaTurn } = currentTurn(input.messages);
+  if (personaTurn) return { extracted: false, written: false, reason: 'persona_interview' };
 
   if (!assistantText) {
     return { extracted: false, written: false, reason: 'no_assistant_text' };

@@ -201,6 +201,7 @@ describe('CLI setup & doctor v3 — zero legacy workspace writes (TC-11.6 / TC-1
       );
       const setupJson = JSON.parse(setupOut);
       expect(setupJson.proactiveGreetingEnabled).toBe(true);
+      expect(setupJson.warnings.join(' ')).toContain('commands.ownerAllowFrom');
       expect(setupJson.automation).toEqual({ id: job.id, agentId: 'main', delivery: 'owner', enabled: true });
       expect(JSON.parse(fs.readFileSync(path.join(temp, 'jobs.json'), 'utf8'))[0].enabled).toBe(true);
       const patched = JSON.parse(fs.readFileSync(configPath, 'utf8'));
@@ -218,6 +219,7 @@ describe('CLI setup & doctor v3 — zero legacy workspace writes (TC-11.6 / TC-1
         { encoding: 'utf8', env },
       );
       const warnJson = JSON.parse(warnOut);
+      expect(warnJson.warnings.join(' ')).toContain('commands.ownerAllowFrom');
       expect(warnJson.warnings.some((w: string) => w.includes('.timeline-cache'))).toBe(true);
       expect(warnJson.warnings.some((w: string) => w.includes('HEARTBEAT.md'))).toBe(true);
 

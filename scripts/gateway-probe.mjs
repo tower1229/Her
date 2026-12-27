@@ -9,6 +9,11 @@ import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { startMockOpenAiServer } from './mock-openai.mjs';
 
+// Allow a full host turn after admission, plus time to receive its terminal event.
+const turnTimeoutSeconds = 60;
+const admissionMs = 60_000;
+const terminalMs = turnTimeoutSeconds * 1000 + 10_000;
+
 async function localPort() {
   const server = net.createServer();
   server.listen(0, '127.0.0.1');
@@ -18,7 +23,7 @@ async function localPort() {
   return port;
 }
 
-function prepareGateway({ temp, nodeBin, port, pluginRoot, pluginId, mockServer }) {
+function prepareGateway({ temp, nodeBin, port, pluginRoot, pluginId, mockServer, configure }) {
   const workspace = path.join(temp, 'workspace');
   const stateDir = path.join(temp, 'state');
   const configPath = path.join(temp, 'openclaw.json');
@@ -44,7 +49,7 @@ function prepareGateway({ temp, nodeBin, port, pluginRoot, pluginId, mockServer 
       },
     },
     cron: { enabled: false },
-    agents: { defaults: { workspace, model: { primary: 'mock-openai/mock-main', fallbacks: [] }, thinkingDefault: 'off', timeoutSeconds: 60 }, entries: { main: {} } },
+    agents: { defaults: { workspace, model: { primary: 'mock-openai/mock-main', fallbacks: [] }, thinkingDefault: 'off', timeoutSeconds: turnTimeoutSeconds }, entries: { main: {} } },
     tools: { profile: 'coding', alsoAllow: [pluginId] },
     memory: { search: { provider: 'none' } },
     plugins: {
@@ -57,8 +62,6 @@ function prepareGateway({ temp, nodeBin, port, pluginRoot, pluginId, mockServer 
     },
     logging: { level: 'warn', consoleLevel: 'warn', file: gatewayLogPath },
   };
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
-
   const env = { ...process.env };
   const existingPath = env.Path || env.PATH || '';
   delete env.Path;
@@ -68,14 +71,16 @@ function prepareGateway({ temp, nodeBin, port, pluginRoot, pluginId, mockServer 
   env.OPENCLAW_CONFIG_PATH = configPath;
   env.OPENCLAW_HOME = temp;
   env.OPENCLAW_GATEWAY_TOKEN = token;
+  configure?.(config, env);
+  fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
   return { workspace, env, token };
 }
 
 async function stopChild(child, name) {
   if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
-    const deadline = setTimeout(() => reject(new Error(name + ' did not exit')), 10_000);
+    const timer = setTimeout(() => child.kill('SIGKILL'), 15_000);
+    const deadline = setTimeout(() => reject(new Error(name + ' did not exit')), 20_000);
     // These children have no piped stdio. IPC shutdown and process exit are independent.
     child.once('exit', () => { clearTimeout(timer); clearTimeout(deadline); resolve(); });
     if (child.connected) child.disconnect();
@@ -135,16 +140,18 @@ async function invokeTool(port, token, tool, args, sessionKey) {
   throw new Error(`Tool ${tool} unavailable`);
 }
 
-async function checkConversation({ client, signal, port, token, mockServer, workspace }) {
+async function send(client, signal, sessionKey, message) {
+  signal.throwIfAborted();
+  client.send({ sessionKey, message, admissionMs, terminalMs });
+  const receipt = await receive(client, signal, admissionMs + terminalMs + 5_000);
+  assert.equal(receipt.state, 'final');
+  assert.equal(receipt.sessionKey, sessionKey);
+  assert.ok(receipt.runId);
+}
+
+async function checkConversation({ sendChat: chat, port, token, mockServer, workspace }) {
   const sessionKey = 'agent:main:v3-smoke-' + randomUUID();
-  const sendChat = async message => {
-    signal.throwIfAborted();
-    client.send({ sessionKey, message });
-    const receipt = await receive(client, signal, 110_000);
-    assert.equal(receipt.state, 'final');
-    assert.equal(receipt.sessionKey, sessionKey);
-    assert.ok(receipt.runId);
-  };
+  const sendChat = message => chat(sessionKey, message);
   const resolve = args => invokeTool(port, token, 'timeline_resolve', args, sessionKey);
 
   // 1. Async extraction on agent_end + non-blocking + Stella-Selfie timeline_resolve("现在")
@@ -193,25 +200,37 @@ async function checkConversation({ client, signal, port, token, mockServer, work
   return { passed: true, extractorCalls: extractorReqs.length, totalRequests: mockServer.requests.length };
 }
 
-export async function runGatewayE2e(hostRoot, pluginRoot, nodeBin, pluginId) {
+export async function runGatewayE2e(hostRoot, pluginRoot, nodeBin, pluginId, options = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'her-v3-e2e-'));
   const lifetime = new AbortController();
   let mockServer, gateway, client, failure;
   try {
     mockServer = await startMockOpenAiServer();
     const port = await localPort();
-    const { workspace, env, token } = prepareGateway({ temp, nodeBin, port, pluginRoot, pluginId, mockServer });
+    const { workspace, env, token } = prepareGateway({ temp, nodeBin, port, pluginRoot, pluginId, mockServer, configure: options.configure });
     const args = [path.join(hostRoot, 'openclaw.mjs'), 'gateway', 'run', '--port', String(port), '--bind', 'loopback'];
+    const windows = process.platform === 'win32';
+    if (windows) args.unshift('--import', new URL('./gateway-shutdown.mjs', import.meta.url).href);
     gateway = watch(spawn(nodeBin, args, {
-      cwd: workspace, env, windowsHide: true, stdio: 'ignore',
+      cwd: workspace, env, windowsHide: true, stdio: windows ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore',
     }), 'Gateway', lifetime);
     await waitForGateway(port, lifetime.signal);
-    client = watch(fork(new URL('./live-gateway-client.mjs', import.meta.url), [], {
+    client = watch(fork(new URL('./live-gateway-client.mjs', import.meta.url), options.deviceIdentity ? ['--paired'] : [], {
       execPath: nodeBin, cwd: workspace, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
       env: { ...env, OPENCLAW_PACKAGE_ROOT: hostRoot, HER_LIVE_GATEWAY_URL: 'ws://127.0.0.1:' + port },
     }), 'Chat client', lifetime);
+    if (options.deviceIdentity) client.send(options.deviceIdentity);
     assert.equal((await receive(client, lifetime.signal, 30_000)).ready, true);
-    return await checkConversation({ client, signal: lifetime.signal, port, token, mockServer, workspace });
+    const sendChat = async (key, message) => {
+      const before = mockServer.requests.length;
+      try {
+        await send(client, lifetime.signal, key, message);
+      } catch (cause) {
+        const requests = mockServer.requests.length - before;
+        throw new Error('Gateway turn failed after ' + requests + ' local model requests', { cause });
+      }
+    };
+    return await (options.verify ?? checkConversation)({ sendChat, port, token, mockServer, workspace });
   } catch (error) {
     failure = error;
     throw error;

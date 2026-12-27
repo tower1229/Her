@@ -1,48 +1,74 @@
-# Her v3.0 系统架构说明
+# Her 如何维护时间线
 
-> 版本：`3.0.0`
-> 宿主基线：**OpenClaw `>=2026.12.21`**（Node `>=24`）
-> 核心边界：**LLM 负责理解、表达与语义提取；脚本负责约束、验证、持久化与状态机。**
+[文档首页](README.md) · [数据读取](timeline-consumption-protocol.md) · [模型与程序的分工](timeline-llm-runtime-boundary.md) · [协作接口](tri-component-contract-v2.md)
 
----
+Her 记录 Agent 此刻的活动、跨时段事件和已经发生的场景。用户希望怎样被回应、人物长期是什么样、此刻在做什么，各有自己的数据来源。单独安装 Her 就能读写时间线，问候默认关闭。
 
-## 1. 系统定位与经典 Stella 三件套协同
-
-Her（`stella-timeline-plugin`）是 OpenClaw 的原生时间现实层与主动陪伴引擎。它与另外两个独立项目共同构成完整的经典 Stella 体验：
-
-```mermaid
-flowchart LR
-    ZY["Zhuang-Yan\n(persona-plugin + persona-skill)\n她是谁：受管静态人格档案"]
-    HER["Her v3.0\n(stella-timeline-plugin)\n她在经历什么：动态时间现实与主动陪伴"]
-    SS["Stella-Selfie\n(stella-selfie)\n她此刻长什么样：人脸一致的场景出图"]
-
-    ZY -->|"正向：persona/PERSONA_PROFILE.md -> PersonaContractV1\n+ after_tool_call (persona_lifecycle_v2 建档冷启动)"| HER
-    HER -->|"反向：after_tool_call_v2\n(timeline_transition 6 域封闭 persona_effect)"| ZY
-    HER -->|"视觉锚点：timeline_resolve -> result.consumption.{selfie_ready, scene}\n+ before_prompt_build [TIMELINE_ACTIVE_SCENE]"| SS
-    ZY -.->|"IDENTITY.md (Avatar / AvatarsDir / Home City)"| SS
-```
-
----
-
-## 2. 运行时双轨数据流（路线 B）
-
-v3.0 彻底移除了 v2 时代的多层 Subagent 串行会话编排与 `memory/YYYY-MM-DD.md` 文本日记，转为**热路径零 LLM 直推 + 后台异步沉淀 + 结构化原生存储**：
+## 一次对话怎样经过 Her
 
 ```mermaid
 flowchart TD
-    U["用户消息"] --> MR["typed hook: message_received\n更新 engagement_state (CAS)"]
-    MR --> BPB["before_prompt_build (严格零 LLM，意图分层)\n普通闲聊：prependSystemContext (静默背景原则 + SILENT_BACKGROUND)\n时间/场景/自拍：+ prependContext (活跃态 / 视觉锚点 / 近72h / 世界节律 / 人设)"]
-    BPB --> MAIN["主模型推理 (命中当前场景时可直接回答)"]
-    MAIN -.->|"历史深查 / 自拍调用"| TR["timeline_resolve\n快速只读模式 0 LLM 返回 consumption\n历史或宏观细化由模型规划"]
-    MAIN -.->|"显式状态迁移"| TT["timeline_transition\n结构化 0 LLM / 自然语言由模型规划\n截断旧事件 + 可选 persona_effect (after_tool_call_v2 6 域封闭演化)"]
-    MAIN --> REPLY["返回用户回复"]
-    REPLY --> AE["agent_end (KeyedAsyncQueue 串行)\n后台 api.runtime.llm.complete 提取隐式事实与视觉细节\n经 event_guard 校验写入 openKeyedStoreV2"]
-    AE -->|"下一轮自动命中"| BPB
+  U["用户消息"] --> P{"需要场景细节吗"}
+  P -->|普通任务和寒暄| S["简短背景指引"]
+  P -->|时间、场景或外观| C["当前场景与近期记录"]
+  S --> A["Agent 处理本轮请求"]
+  C --> A
+  A -->|需要查询或明确切换| T["时间线工具"]
+  T -->|产生写入候选| V["校验候选事件"]
+  A -->|符合提取条件的回复| X["后台提取候选"]
+  X --> V
+  V -->|确认写入| E[("时间线")]
+  E -->|供后续回合读取| C
 ```
 
----
+1. **回答前。** `before_prompt_build` 先确定 Agent、工作区、时间和档案。普通任务只附系统指引，有活跃场景时可带简短背景。需要时间、场景、穿着或切换时才补充详细记录。默认近期窗口为 72 小时。
+2. **需要工具时。** `timeline_resolve` 可以只读已有记录，也可按模式补全场景。`timeline_transition` 处理明确的状态变化。二者都通过宿主注册输入和输出结构。读取场景不一定会写入。
+3. **回答后。** `agent_end` 在成功轮次检查是否需要提取。无正文、纯控制回复、已用时间线工具、采访与建档轮次均跳过。其余按分区和会话排队，钩子等待本轮状态操作完成。失败日志记录类别，不转录对话或原始提供方响应。
+4. **继续下一轮。** `/timeline` 直接读存储。新工作区为空也有合法结果。过去的场景只在相关问题中使用，不能当作用户本人的经历。
 
-## 3. 原生持久化存储（`openKeyedStoreV2`）
+## 插件怎样独立工作和联动
+
+```mermaid
+flowchart LR
+  W["用户、问卷或其他提供方"] --> U["USER.md 的 v1 区块"]
+  U -->|本人私聊使用五项| Z["庄颜"]
+  U -->|通过授权和目标核验后读取三项| G["Her 问候"]
+  O["宿主任务与联系状态"] --> G
+  G -->|提示与回执| O
+  Z -->|稳定档案和建档事件| H["Her 时间线"]
+  H -->|已提交的长期变化| Z
+  H -->|只读场景| V["视觉工具等消费者"]
+```
+
+| 数据路径 | 独立使用 | 联动时增加的能力 |
+| --- | --- | --- |
+| [接收偏好 v1](protocols/interaction-preferences/v1/guide.zh-CN.md) | 只用一项也可以，第三方可自行读写 | 庄颜写五项并用于本人私聊。Her 只在问候中消费亲近、外显、情绪上限 |
+| [稳定人物档案](PERSONA_PROFILE.md) | 没有档案时仍能使用时间线 | 优先解析结构化人物事实，减少重复提取 |
+| [建档和演化](tri-component-contract-v2.md) | 没有订阅方也能完成场景切换 | 一次建档可生成首个场景。已确认的长期变化可由庄颜校验后写回受管档案 |
+| [问候](proactive-greeting.md) | 管理员启用已有任务，Her 核验唯一目标和联系状态 | 只调整允许范围内的门槛与措辞。问卷不授予联系权限 |
+
+`after_tool_call` 监听三个工具。`persona_interview_advance` 只标识采访轮。`persona_commit_initialization` 与 `persona_rebuild_managed_profile` 还可能提供建档事件。为覆盖嵌套调用，插件暂存至多 512 个运行 ID，`agent_end` 消费后即移除。正常的后续会话继续提取。
+
+### 问候独立于聊天
+
+`message_received` 记录可信私聊、暂停与拒收。`heartbeat_prompt_contribution` 先验证 Agent、工作区、任务、目标和联系状态，再读偏好、活动及作息。检查通过时保存待发预留，宿主负责投递，`message_sent` 核对结果。关闭或非目标 Agent 时不贡献提示。已进入检查但不合格时要求 `NO_REPLY`。具体条件见[问候排障](proactive-greeting.md#为什么没有收到问候)。
+
+## 运行配置
+
+以下键位于 `plugins.entries.stella-timeline-plugin.config`。完整类型和范围见[插件清单](../openclaw.plugin.json)，宿主权限见[安装说明](install.md#setup-会改什么)。
+
+| 键 | 默认值 | 行为 |
+| --- | --- | --- |
+| `enablePromptTimelineContext` | `true` | 开关对话前的场景提示 |
+| `promptTimelineLookbackHours` | `72` | 近期记录的回看小时数。它不决定数据保留时间 |
+| `promptTimelineMacroThresholdMinutes` | `120` | 无父事件且时长严格超过此分钟数，视为持续事件 |
+| `enableAsyncExtraction` | `true` | 允许符合条件的回复在结束后提取场景 |
+| `llmTimeoutMs` | `45000` | 内部模型调用超时。后台提取另有上限 |
+| `enableTrace`、`traceLogPath` | `true`、未指定 | 两项同时配置才写跟踪文件。工具返回的跟踪字段另由调用路径决定 |
+| `proactiveGreeting.enabled` | `false` | 启用前需[核对宿主任务和联系人](proactive-greeting.md#配置和确认目标) |
+| `legacyEngagementRoot` | 未指定 | v2 同意记录在工作区内的相对目录。升级时由 setup 保留旧位置 |
+
+## 存储和并发
 
 OpenClaw 的 `openKeyedStoreV2({ retention: 'retained' })` 保存运行状态。分区取自规范化 agent ID 和工作区绝对路径的 SHA-256 摘要。工具、命令、记忆扩展及 Hook 共用这套归属解析。多个 agent 共用工作区时仍各自隔离。多代理环境中缺少归属或会话与 agent 冲突时拒绝读取，避免回落到其他人的记录。
 
@@ -56,26 +82,9 @@ OpenClaw 的 `openKeyedStoreV2({ retention: 'retained' })` 保存运行状态。
 
 `TimelineEventStore.commitScene` 在事务前读取版本并计算去重、截断与插入。状态工作线程中的 `timeline-operation-api.ts` 在同一事务检查版本，写入事件、索引与新版本。仅在确认版本冲突时重新计算，最多尝试 16 次。后台补录遇到后续同类事件时，补录区间止于后续事件的起点。并发写入的更新场景保留原有开始时间。
 
-升级请先备份宿主状态和工作区。无法证实归属的预览版事件和缓存保留在原键下，不参与新分区查询。v2 同意状态按[迁移规则](./proactive-greeting.md)只读导入。回滚前恢复与旧版本兼容的备份，避免旧版本写入 retained 状态。
+`timeline_active` 只登记会话扩展。宿主支持时，`registerMemoryPromptSupplement` 附加使用指引，`registerMemoryCorpusSupplement` 提供搜索和 `timeline/<event_id>` 读取。它们不占用独占记忆槽，也不要求写每日日志。升级前按[迁移说明](proactive-greeting.md#旧版同意状态)保存旧数据。
 
----
-
-## 4. OpenClaw `2026.12.21+` 原生扩展点
-
-入口 `index.ts` 使用官方 `definePluginEntry`，通过 `src/runtime/openclaw_plugin_runtime.ts` 注册：
-
-- **2 个工具**（均声明 `outputSchema`）：`timeline_resolve`、`timeline_transition`
-- **6 个 typed hooks**：`before_prompt_build`、`agent_end`、`heartbeat_prompt_contribution`、`after_tool_call`（`matcher: ['persona_commit_initialization', 'persona_rebuild_managed_profile']`）、`message_received`、`message_sent`
-- **非独占记忆扩展**（不占用排他的 `memory` / `contextEngine` slot）：
-  - `api.registerMemoryPromptSupplement`（替代侵入式改写 `AGENTS.md`/`SOUL.md`）
-  - `api.registerMemoryCorpusSupplement`（向宿主记忆语料补充结构化时间线）
-- **会话与指令扩展**：
-  - `api.session.state.registerSessionExtension('timeline_active')`
-  - `api.registerCommand('timeline')`（零 LLM 实时查看当前状态）
-
----
-
-## 5. 模块分层
+## 维护者代码索引
 
 | 目录 | 职责 |
 |---|---|
@@ -89,12 +98,3 @@ OpenClaw 的 `openKeyedStoreV2({ retention: 'retained' })` 保存运行状态。
 | `bin/` 与 `scripts/` | 发布两个 CLI 和共享配置、迁移及任务校验模块。开发环境的打包、同步、模拟模型、Gateway 和发布脚本不随插件安装 |
 
 显式切换、后台抽取、读取补全共用 `prepareTimelineEvent`。处理顺序为输入校验、构建候选、领域检查和存储提交。判断是否写入由调用路径负责，存储层在提交时重新检查并发冲突。新增场景字段应同步更新输入转换、事件类型、消费视图和相应的契约测试。
-
----
-
-## 6. 关联兄弟项目协同现状与后续方向
-
-三件套冻结契约详见 [Stella 三件套协同契约 v2](./tri-component-contract-v2.md)：
-
-- **Stella-Selfie（`v2.1+`）**：已落地消费 Her v3 `before_prompt_build` 注入的 `[TIMELINE_ACTIVE_SCENE]`（稀疏自拍免二次调用 `timeline_resolve`）、完整消费 `result.consumption.scene` 持久化视觉字段与 `PERSONA_PROFILE.md` 审美先验，并支持建档期初代定妆照生成；后续可进一步探索通过 `generateForPlugin` 与主动陪伴联动随手拍。
-- **Zhuang-Yan（`v2.0+`）**：已完成 `openKeyedStoreV2` 权威存储、`PERSONA_PROFILE.md` 扩展导出、`persona_lifecycle_v2` 建档/重建冷启动事件发射，以及通过 OpenClaw 原生 `after_tool_call`（`matcher: ['timeline_transition']`）原子消费全部 6 域封闭演化 Patch（`relocation` / `career_change` / `durable_rhythm_change` / `appearance_style_shift` / `living_environment_change` / `durable_habit_change`）。

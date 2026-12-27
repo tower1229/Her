@@ -1,37 +1,43 @@
-# LLM 与脚本职责边界（v3.0）
+# 哪些步骤会调用模型
 
-> 一句话原则：**LLM 负责理解、表达与语义提取；脚本负责约束、验证、持久化与状态机。**
+[文档首页](README.md) · [系统架构](architecture.md) · [工具输入与输出](timeline-consumption-protocol.md) · [测试指南](testing-guide.md)
 
----
+**要保证 Her 不增加推理请求**，查状态用 `/timeline`，查当前场景用 `read_only_fast`，切换场景同时提供非空地点和动作。只读历史查询仍可能调用模型。以下计数只讨论插件内部请求，宿主主对话和自动任务另算。
 
-## 1. OpenClaw `>=2026.12.21` 推理合约（`api.runtime.llm.complete`）
+## 一次请求由谁处理
 
-v3.0 全面淘汰 `subagent.run` / `waitForRun` / `getSessionMessages` / `deleteSession` 手动会话状态机，所有内部结构化推理统一通过 `src/runtime/llm_json_client.ts` 调用宿主 `api.runtime.llm.complete`：
+| 入口 | 模型工作 | 程序工作 |
+| --- | --- | --- |
+| `before_prompt_build` | 无额外调用 | 按意图选简短背景或详细上下文，读取近期与活跃事件、人物、当地日期和作息 |
+| `/timeline`、`read_only_fast` | 无 | 只查状态或活跃场景，允许空结果 |
+| `timeline_resolve` 其他模式 | 当前短时场景命中可省略调用。其余可能选择历史候选，只有 `allow_generate` 允许补全 | 召回、校验、去重，拒绝候选外事件和不合法父事件 |
+| `timeline_transition` | 结构化切换无调用。仅自然语言 `directive` 需要模型规划 | 校验变化和场景连续性，提交成功后才返回可选的长期变化补丁 |
+| `agent_end` | 符合条件时尝试一次提取 | 跳过采访等轮次，控制输入长度，串行校验并提交 |
+| `after_tool_call` | 无 | 标记采访轮，根据两种成功的建档结果写入首个场景并去重 |
+| `heartbeat_prompt_contribution` | 资格判断无调用。放行后由宿主任务生成问候 | 核实授权、暂停、路由、偏好、时间和活动，在同一轮状态更新中保存预留 |
 
-1. **禁止覆盖目标模型**：OpenClaw `2026.12.21+` 对第三方插件强制禁止传 `model` 参数（会报 `Plugin LLM completion cannot override the target model.`），因此始终复用当前 agent 默认模型。
-2. **双模式自动回退**：
-   - 优先 `direct` 模式：`responseFormat: { type: 'json_object' }`、`temperature: 0`、`AbortSignal.timeout(timeoutMs)`；
-   - 当宿主运行在 CLI/harness 后端不支持 direct 时，自动回退 `execution: { mode: 'isolated-agent-runtime', timeoutMs }` + `outputSchema`；
-   - `agent_end` 后台抽取进一步采用轻量配置：`useUtilityModel: true`、`reasoning: 'off'`、`maxTokens: 600`、`allowIsolatedFallback: false`、超时上限 `22s`。
-3. **Hook 生命周期约束**：
-   - `before_prompt_build` 与 `heartbeat_prompt_contribution` **严格零 LLM**（绝不触发 legacy persona LLM 抽取或推理）。
-   - `agent_end` 内必须 `await` 后台队列任务（由 OpenClaw 宿主 `runAgentEndSideEffectsAsync` 异步承载），避免 hook 提前返回触发 `asyncWorkScope` abort 导致 `openKeyedStoreV2` 写入中止。
+## 哪些内容会进入模型
 
----
+### 查询和补全
 
-`resolution_summary.llm_calls`、`timeline_transition.llm_calls` 和相应 trace 记录当前工具执行期间实际发起的 `llm.complete` 调用次数，包括人设抽取、失败和 isolated 回退。这个数字不包含宿主主对话或另一次 `agent_end` 的调用。旧人设冷缓存时，慢路径可额外进行最多两轮人设抽取。快速路径只读托管文件、已验证缓存或默认值。
+历史关键词检索最多扫描最近 4096 条，保留最多 15 条匹配，与活跃事件和近 30 天记录合并。按 ID 去重后最多提供 35 个候选。模型只能复用已提供的候选。没有模型客户端时可以复用关键词命中的记录，否则返回空结果。
 
-历史关键词匹配最多扫描最近 4096 条，取 15 条匹配，与活跃场景、近 30 天记录按事件 ID 去重。最终只允许模型选择提示中列出的最多 35 个候选。父事件必须匹配当前活跃的宏观事件。提供具体时间时验证日期和偏移量，按请求时区归日并保留毫秒。非法候选不会生成替代事实。
+允许补全时，候选必须通过时间、时区、节律、外观与父事件校验。时间戳保留毫秒，按请求时区归日。校验失败不补写替代事实。`read_only` 不新增时间线事件，但可能写入经过验证的旧人物资料缓存。
 
-`agent_end` 只读取最后一条用户消息之后的助手回复，跳过控制回复和已使用时间线工具的回合。每段消息最多取 1200 个字符并标记截断，抽取请求最多等待 22 秒，不启用 isolated 回退。
+### 旧人物资料
 
-## 2. 职责边界矩阵
+只有缺少 [PROFILE](PERSONA_PROFILE.md)、本地缓存未命中且当前路径允许模型时，才可能提取既有的 SOUL、MEMORY 和 IDENTITY 内容。最多两轮提取，模型回退可能增加实际请求数。检查 PROFILE、读取偏好和计算问候资格都不触发这种提取。
 
-| 环节 | LLM 职责 | 脚本职责 |
-|---|---|---|
-| **热路径读 (`before_prompt_build`)** | 主模型基于注入上下文直接自然回答 | 分页读取 `openKeyedStoreV2` 活跃态 + 近 72h 摘要 + 世界节律/节假日/季节 + `PERSONA_PROFILE.md` + 对话粘性，零 LLM |
-| **后台沉淀 (`agent_end`)** | 单次 `llm.complete` 判断是否陈述新生活事实并提取结构化事件与视觉细节 | `KeyedAsyncQueue` 同会话串行化；`event_guard` 校验未来时间/世界节律/同日外观继承；指纹与近期重复幂等去重；写入 `openKeyedStoreV2` |
-| **显式状态迁移 (`timeline_transition`)** | 结构化入参时 **0 次 LLM**；仅自然语言 `directive` 需要模型规划 | 秒级截断旧活跃事件、宏观微任务挂载、物理冲突拦截、发射 `after_tool_call_v2` 标准化 `persona_effect`（6 域封闭 Patch + `sha256` digest）供 `Zhuang-Yan` 原子消费 |
-| **建档冷启动 (`after_tool_call` / `persona_lifecycle_v2`)** | **0 次 LLM** | 监听 `persona_commit_initialization` / `persona_rebuild_managed_profile`，清缓存、重建时截断旧活跃态，并按角色时区/默认环境/家居穿搭写入首条活跃场景 |
-| **历史查询与自拍锚点 (`timeline_resolve`)** | 瞬时场景命中或 `read_only_fast` **0 次 LLM**。历史查询、补全和宏观细化可调用模型 | 中英文 token 评分历史召回、`event_guard` 防递归与节律守卫、构建 `result.consumption.{query, fact, scene, selfie_ready}`、异常遗忘降级 |
-| **主动问候 (`engagement`)** | 仅在预检放行时生成 1 条低压力问候 | `openKeyedStoreV2` CAS 状态更新、静默/24h/72h/白天窗口/睡眠洗澡避让/opt-out/单用户守卫全部由纯脚本硬判定 |
+### 回复后的提取
+
+`agent_end` 只看当前用户轮及其后的助手内容。发送给提取器的用户消息和助手回复各最多截取 1200 个字符，超长追加省略号，并提供至多 6 条近期记录。没有正文、失败、只有控制回复、已用时间线工具、采访或建档时跳过。嵌套工具调用通过运行 ID 标识，不暂停后续会话。
+
+提取请求采用 `useUtilityModel: true`、`reasoning: "off"`、`maxTokens: 600`，超时取配置与 22 秒中的较小值，不回退到隔离运行。钩子等待分区与会话队列中的操作完成，使宿主保留写入范围。失败日志记录错误类别，不写入原始提供方响应。关闭 `enableAsyncExtraction` 可停用这一步。
+
+## 调用、回退与计数
+
+1. `src/runtime/llm_json_client.ts` 通过 `api.runtime.llm.complete` 请求结构化结果，不指定 `model`。优先用直接请求，设置 JSON 对象响应、温度 0 和超时信号。
+2. 直接请求失败且允许回退、未中止或超时、剩余预算至少 3 秒时，才尝试 `isolated-agent-runtime`。有输出结构时一并提供。两种方式共享超时预算。
+3. 读取 `timeline_resolve` 返回的 `resolution_summary.llm_calls` 或 `timeline_transition` 的 `llm_calls`。计数包括这次工具内部的提取、失败和回退，不包括另一次 `agent_end`。温度为零也不能保证模型逐字复现。
+
+**偏好在哪里生效**　Her 的普通聊天只补时间线。接收偏好由[问候程序](proactive-greeting.md#公开接收偏好)映射成有限的措辞与等待规则，联系权限和频率都由程序检查。问候预检本身不计为一次模型生成。

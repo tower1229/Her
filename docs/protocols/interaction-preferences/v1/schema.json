@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Interaction Preferences v1",
+  "type": "object",
+  "required": [
+    "version"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "expressiveness": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    "pacing": {
+      "type": "string",
+      "enum": [
+        "slow",
+        "medium",
+        "fast"
+      ]
+    },
+    "closeness_preference": {
+      "type": "string",
+      "enum": [
+        "reserved",
+        "respectful",
+        "proactive"
+      ]
+    },
+    "emotional_intensity_tolerance": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    "first_need_when_distressed": {
+      "type": "string",
+      "enum": [
+        "emotion_first",
+        "clarity_first",
+        "mixed"
+      ]
+    }
+  },
+  "anyOf": [
+    {
+      "required": [
+        "expressiveness"
+      ]
+    },
+    {
+      "required": [
+        "pacing"
+      ]
+    },
+    {
+      "required": [
+        "closeness_preference"
+      ]
+    },
+    {
+      "required": [
+        "emotional_intensity_tolerance"
+      ]
+    },
+    {
+      "required": [
+        "first_need_when_distressed"
+      ]
+    }
+  ],
+  "additionalProperties": true
+}

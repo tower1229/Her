@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Her</title>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0.75" y2="1">
+      <stop stop-color="#DE3845"/><stop offset="1" stop-color="#930738"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.85" cy="0.02" r="0.93">
+      <stop stop-color="#FF9267" stop-opacity=".45"/><stop offset="1" stop-color="#FF9267" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="tile"><rect width="512" height="512" rx="114"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect width="512" height="512" fill="url(#sky)"/>
+    <rect width="512" height="512" fill="url(#glow)"/>
+    <circle cx="256" cy="256" r="207" stroke="#FFB097" stroke-opacity=".24" stroke-width="2" fill="none"/>
+    <path d="M351 132 A157 157 0 1 0 413 259" stroke="#FFF6DF" stroke-width="32" fill="none" stroke-linecap="round"/>
+    <path d="M256 172 V269 L318 305" stroke="#FFF6DF" stroke-width="31" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="256" cy="269" r="23" fill="#FFF6DF"/>
+    <path transform="translate(400 185) scale(1.07)" d="M0 -50 C7 -15 15 -7 47 0 C15 7 7 15 0 50 C-7 15 -15 7 -47 0 C-15 -7 -7 -15 0 -50Z" fill="#FFE3A5"/>
+  </g>
+</svg>

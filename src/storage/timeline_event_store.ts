@@ -24,7 +24,7 @@ export interface RecentWindowSnapshot {
   activeEvents: TimelineEventV3[];
 }
 
-type SceneMode = 'interrupt' | 'append' | 'insert_micro_task' | 'rebuild' | 'implicit' | 'generated';
+type SceneMode = 'interrupt' | 'append' | 'insert_micro_task' | 'initialize' | 'rebuild' | 'implicit' | 'generated';
 
 interface CommitResult {
   written: boolean;
@@ -218,6 +218,10 @@ export class TimelineEventStore {
     const now = parseInstantMs(nowIso);
     const isDerived = mode === 'implicit' || mode === 'generated';
     return this.mutate<CommitResult>(async () => {
+      if (mode === 'initialize' || mode === 'rebuild') {
+        const existing = await this.getEventById(event.event_id);
+        if (existing) return { changes: [], result: { written: false, reason: 'duplicate_event_id', existing } };
+      }
       if (isDerived) {
         const existing = await this.findDuplicate(event, dedupeMinutes);
         if (existing) return { changes: [], result: { written: false, reason: 'duplicate_recent_event', existing } };

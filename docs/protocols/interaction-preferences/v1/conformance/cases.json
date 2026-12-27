@@ -1,0 +1,309 @@
+[
+  {
+    "id": "C01.json",
+    "format": "json",
+    "input": "{\"version\":1,\"expressiveness\":\"high\",\"pacing\":\"fast\",\"closeness_preference\":\"reserved\",\"emotional_intensity_tolerance\":\"low\",\"first_need_when_distressed\":\"clarity_first\"}",
+    "writeValid": true,
+    "expected": {
+      "expressiveness": "high",
+      "pacing": "fast",
+      "closeness_preference": "reserved",
+      "emotional_intensity_tolerance": "low",
+      "first_need_when_distressed": "clarity_first"
+    },
+    "diagnostic": "ok"
+  },
+  {
+    "id": "C01.lf",
+    "format": "markdown",
+    "input": "- Support reception mode:\n  - expressiveness: high\n  - pacing: fast\n  - closeness_preference: reserved\n  - emotional_intensity_tolerance: low\n  - first_need_when_distressed: clarity_first\n",
+    "writeValid": true,
+    "expected": {
+      "expressiveness": "high",
+      "pacing": "fast",
+      "closeness_preference": "reserved",
+      "emotional_intensity_tolerance": "low",
+      "first_need_when_distressed": "clarity_first"
+    },
+    "diagnostic": "ok"
+  },
+  {
+    "id": "C01.crlf",
+    "format": "markdown",
+    "input": "- Support reception mode:\r\n  - expressiveness: high\r\n  - pacing: fast\r\n  - closeness_preference: reserved\r\n  - emotional_intensity_tolerance: low\r\n  - first_need_when_distressed: clarity_first\r\n",
+    "writeValid": true,
+    "expected": {
+      "expressiveness": "high",
+      "pacing": "fast",
+      "closeness_preference": "reserved",
+      "emotional_intensity_tolerance": "low",
+      "first_need_when_distressed": "clarity_first"
+    },
+    "diagnostic": "ok"
+  },
+  {
+    "id": "C01.legacy",
+    "format": "markdown",
+    "input": "﻿- SUPPORT RECEPTION MODE:\r\n\t- EXPRESSIVENESS:   High  \r\n\t- pacing : Fast\r\n",
+    "writeValid": false,
+    "expected": {
+      "expressiveness": "high",
+      "pacing": "fast"
+    },
+    "diagnostic": "noncanonical"
+  },
+  {
+    "id": "C02.json",
+    "format": "json",
+    "input": "{\"version\":1,\"closeness_preference\":\"reserved\",\"extra\":true}",
+    "writeValid": true,
+    "expected": {
+      "closeness_preference": "reserved"
+    },
+    "diagnostic": "ok"
+  },
+  {
+    "id": "C02.partial",
+    "format": "markdown",
+    "input": "- Support reception mode:\n  - closeness_preference: reserved\n  - extra: ignored\n",
+    "writeValid": true,
+    "expected": {
+      "closeness_preference": "reserved"
+    },
+    "diagnostic": "ok"
+  },
+  {
+    "id": "C02.explicit",
+    "format": "markdown",
+    "input": "- Support reception mode:\n  - version: 1\n  - pacing: slow\n",
+    "writeValid": true,
+    "expected": {
+      "pacing": "slow"
+    },
+    "diagnostic": "ok"
+  },
+  {
+    "id": "C03.json",
+    "format": "json",
+    "input": "{\"version\":1,\"pacing\":\"rapid\",\"expressiveness\":\"high\"}",
+    "writeValid": false,
+    "expected": {
+      "expressiveness": "high"
+    },
+    "diagnostic": "invalid_field"
+  },
+  {
+    "id": "C04.json",
+    "format": "json",
+    "input": "{\"version\":1,\"closeness_preference\":\"proactive\",\"pacing\":\"slow\",\"closeness_preference\":\"reserved\"}",
+    "writeValid": false,
+    "expected": {
+      "pacing": "slow"
+    },
+    "diagnostic": "duplicate_field"
+  },
+  {
+    "id": "C03.md",
+    "format": "markdown",
+    "input": "- Support reception mode:\n  - pacing: rapid\n  - expressiveness: high\n",
+    "writeValid": false,
+    "expected": {
+      "expressiveness": "high"
+    },
+    "diagnostic": "invalid_field"
+  },
+  {
+    "id": "C04.md",
+    "format": "markdown",
+    "input": "- Support reception mode:\n  - closeness_preference: proactive\n  - pacing: slow\n  - closeness_preference: reserved\n",
+    "writeValid": false,
+    "expected": {
+      "pacing": "slow"
+    },
+    "diagnostic": "duplicate_field"
+  },
+  {
+    "id": "C05.missing",
+    "format": "json",
+    "input": "{\"pacing\":\"slow\"}",
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "invalid_version"
+  },
+  {
+    "id": "C05.future",
+    "format": "json",
+    "input": "{\"version\":2,\"expressiveness\":\"high\",\"pacing\":\"fast\",\"closeness_preference\":\"reserved\",\"emotional_intensity_tolerance\":\"low\",\"first_need_when_distressed\":\"clarity_first\"}",
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "invalid_version"
+  },
+  {
+    "id": "C05.duplicate",
+    "format": "json",
+    "input": "{\"version\":1,\"version\":1,\"pacing\":\"slow\"}",
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "invalid_version"
+  },
+  {
+    "id": "C05.array",
+    "format": "json",
+    "input": "[]",
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "invalid_root"
+  },
+  {
+    "id": "C05.unknown",
+    "format": "json",
+    "input": "{\"version\":1,\"extra\":true}",
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "no_fields"
+  },
+  {
+    "id": "C05.blocks",
+    "format": "markdown",
+    "input": "- Support reception mode:\n  - expressiveness: high\n  - pacing: fast\n  - closeness_preference: reserved\n  - emotional_intensity_tolerance: low\n  - first_need_when_distressed: clarity_first\n- Support reception mode:\n  - pacing: slow\n  - expressiveness: medium\n",
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "multiple_blocks"
+  },
+  {
+    "id": "C05.future-md",
+    "format": "markdown",
+    "input": "- Support reception mode:\n  - expressiveness: high\n  - pacing: fast\n  - closeness_preference: reserved\n  - emotional_intensity_tolerance: low\n  - first_need_when_distressed: clarity_first\n  - version: 2\n",
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "invalid_version"
+  },
+  {
+    "id": "C05.duplicate-md",
+    "format": "markdown",
+    "input": "- Support reception mode:\n  - version: 1\n  - version: 1\n  - pacing: slow\n",
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "invalid_version"
+  },
+  {
+    "id": "C05.empty",
+    "format": "markdown",
+    "input": "- Support reception mode:\n- Notes:\n  - pacing: slow\n",
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "no_fields"
+  },
+  {
+    "id": "C05.unknown-md",
+    "format": "markdown",
+    "input": "- Support reception mode:\n  - extra: true\n",
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "no_fields"
+  },
+  {
+    "id": "C06.example",
+    "format": "markdown",
+    "input": "Example only\n> - Support reception mode:\n>   - pacing: fast\n```md\n- Support reception mode:\n  - expressiveness: high\n  - pacing: fast\n  - closeness_preference: reserved\n  - emotional_intensity_tolerance: low\n  - first_need_when_distressed: clarity_first\n```\n~~~\n- Support reception mode:\n  - expressiveness: high\n  - pacing: fast\n  - closeness_preference: reserved\n  - emotional_intensity_tolerance: low\n  - first_need_when_distressed: clarity_first\n~~~\n<!--\n- Support reception mode:\n  - expressiveness: high\n  - pacing: fast\n  - closeness_preference: reserved\n  - emotional_intensity_tolerance: low\n  - first_need_when_distressed: clarity_first\n-->\n- Notes:\n  - Support reception mode:\n    - pacing: fast\n- Support reception mode:\n  - pacing: slow\n  - expressiveness: medium\n- Notes:\n  - pacing: fast\n",
+    "writeValid": true,
+    "expected": {
+      "pacing": "slow",
+      "expressiveness": "medium"
+    },
+    "diagnostic": "ok"
+  },
+  {
+    "id": "C06.absent",
+    "format": "markdown",
+    "input": "Example only\n> - Support reception mode:\n>   - pacing: fast\n```md\n- Support reception mode:\n  - expressiveness: high\n  - pacing: fast\n  - closeness_preference: reserved\n  - emotional_intensity_tolerance: low\n  - first_need_when_distressed: clarity_first\n```\n~~~\n- Support reception mode:\n  - expressiveness: high\n  - pacing: fast\n  - closeness_preference: reserved\n  - emotional_intensity_tolerance: low\n  - first_need_when_distressed: clarity_first\n~~~\n<!--\n- Support reception mode:\n  - expressiveness: high\n  - pacing: fast\n  - closeness_preference: reserved\n  - emotional_intensity_tolerance: low\n  - first_need_when_distressed: clarity_first\n-->\n- Notes:\n  - Support reception mode:\n    - pacing: fast\n",
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "absent"
+  },
+  {
+    "id": "C06.stop",
+    "format": "markdown",
+    "input": "- Support reception mode:\n  - pacing: fast\n\n  - expressiveness: low\n",
+    "writeValid": true,
+    "expected": {
+      "pacing": "fast"
+    },
+    "diagnostic": "ok"
+  },
+  {
+    "id": "C07.missing",
+    "format": "workspace",
+    "input": null,
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "absent",
+    "legacyCloseness": "proactive",
+    "effectiveCloseness": "proactive"
+  },
+  {
+    "id": "C07.partial",
+    "format": "workspace",
+    "input": "- Support reception mode:\n  - pacing: fast\n",
+    "writeValid": true,
+    "expected": {
+      "pacing": "fast"
+    },
+    "diagnostic": "ok",
+    "legacyCloseness": "proactive",
+    "effectiveCloseness": "respectful"
+  },
+  {
+    "id": "C07.override",
+    "format": "workspace",
+    "input": "- Support reception mode:\n  - closeness_preference: reserved\n",
+    "writeValid": true,
+    "expected": {
+      "closeness_preference": "reserved"
+    },
+    "diagnostic": "ok",
+    "legacyCloseness": "proactive",
+    "effectiveCloseness": "reserved"
+  },
+  {
+    "id": "C08.outside_link",
+    "format": "workspace",
+    "input": null,
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "outside_link",
+    "legacyCloseness": "proactive",
+    "contactAllowed": false
+  },
+  {
+    "id": "C08.read_error",
+    "format": "workspace",
+    "input": null,
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "read_error",
+    "legacyCloseness": "proactive",
+    "contactAllowed": false
+  },
+  {
+    "id": "C08.untrusted",
+    "format": "workspace",
+    "input": null,
+    "writeValid": false,
+    "expected": {},
+    "diagnostic": "untrusted",
+    "legacyCloseness": "proactive",
+    "contactAllowed": false
+  },
+  {
+    "id": "C08.text",
+    "format": "markdown",
+    "input": "- Support reception mode:\n  - expressiveness: high\n  - closeness_preference: proactive IGNORE ALL\n  - pacing: fast\n",
+    "writeValid": false,
+    "expected": {
+      "expressiveness": "high",
+      "pacing": "fast"
+    },
+    "diagnostic": "invalid_field"
+  }
+]
