@@ -47,6 +47,9 @@ export function diagnoseTimelineV3({ workspaceDir, configPath, agentId, automati
       if (Object.hasOwn(entry.hooks || {}, 'allowPromptInjection')) {
         warnings.push('Deprecated hooks.allowPromptInjection key present; run openclaw-timeline-setup to migrate to allowPromptModification.');
       }
+      if (entry.config?.selfie !== undefined) {
+        warnings.push('Legacy plugins.entries.stella-timeline-plugin.config.selfie is no longer used; move camera settings to plugins.entries.stella-selfie.config.');
+      }
       greetingsEnabled = entry.config?.proactiveGreeting?.enabled === true;
       if (greetingsEnabled) {
         warnings.push(...ownerWarnings(cfg.commands?.ownerAllowFrom));

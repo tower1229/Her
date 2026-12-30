@@ -1,4 +1,3 @@
-import { composeCameraRequest } from '../camera/camera-composition';
 import { prepareTimelineEvent } from '../core/event_candidate';
 import { emptyPersonaContract } from '../persona/persona_contract';
 import { runBackgroundExtraction } from '../runtime/background_extractor';
@@ -41,7 +40,7 @@ async function household(city = '上海') {
   };
   const current = () => timelineResolve({ mode: 'read_only_fast' }, deps);
   const history = (query: string) => timelineResolve({ mode: 'read_only', query }, { ...deps, photoHistory: true });
-  const shoot = async () => composeCameraRequest({ mode: 'direct' }, async () => ({ resolved: await current() }));
+  const shoot = async () => (await current()).result?.consumption.scene;
   return { store, next, input, commit, current, history, shoot, anchor, persona, deps };
 }
 

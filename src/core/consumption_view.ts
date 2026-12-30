@@ -5,7 +5,7 @@ import {
   TimelineEventV3,
 } from '../lib/types';
 import { ActivityMode } from '../lib/timeline_semantics';
-import { parseTimestampParts } from '../lib/time-utils';
+import { formatTimestampInTimeZone, parseTimestampParts } from '../lib/time-utils';
 import { buildWorldRhythmSlot } from './world_rhythm';
 import { projectEpisode } from './scene_city';
 
@@ -34,29 +34,39 @@ export function defaultDurationForActivityMode(activityMode?: ActivityMode | str
   }
 }
 
-export function inferTimeOfDay(timestamp: string): 'morning' | 'afternoon' | 'evening' | 'night' {
+export function inferTimeOfDay(
+  timestamp: string,
+  season?: 'spring' | 'summer' | 'autumn' | 'winter',
+): 'morning' | 'afternoon' | 'evening' | 'night' {
   const parts = parseTimestampParts(timestamp);
   const hour = parts?.hour ?? 12;
   if (hour >= 5 && hour < 12) return 'morning';
   if (hour >= 12 && hour < 17) return 'afternoon';
-  if (hour >= 17 && hour < 21) return 'evening';
+  const nightStart = season === 'winter' ? 18 : season === 'summer' ? 20 : 19;
+  if (hour >= 17 && hour < nightStart) return 'evening';
   return 'night';
 }
 
 function deriveLightingHint(event: TimelineEventV3, timeOfDay: string): string {
   if (event.lighting_hint?.trim()) return event.lighting_hint.trim();
   const loc = `${event.location} ${event.action}`.toLowerCase();
+  const isOutdoor = event.capture?.view === 'outdoor' || (event.capture?.view !== 'interior' &&
+    /park|公园|street|街边|步行街|river|[江湖海][畔岸边滩]|beach|outdoor|户外|散步|跑步/.test(loc));
+  if (timeOfDay === 'night') {
+    if (isOutdoor) return 'soft ambient street lighting at night';
+    if (/window|窗|阳台|balcony|cafe|咖啡/.test(loc)) {
+      return 'soft warm indoor lamp light with dark night outside the window';
+    }
+    return 'soft warm indoor lamp light';
+  }
   if (/window|窗|阳台|balcony|cafe|咖啡/.test(loc)) {
     return timeOfDay === 'evening' ? 'warm sunset backlight through window' : 'soft natural window light';
   }
-  if (event.capture?.view === 'outdoor' || (event.capture?.view !== 'interior' &&
-      /park|公园|street|街边|步行街|river|[江湖海][畔岸边滩]|beach|outdoor|户外|散步|跑步/.test(loc))) {
+  if (isOutdoor) {
     if (timeOfDay === 'morning') return 'crisp morning daylight';
     if (timeOfDay === 'afternoon') return 'bright natural outdoor daylight';
-    if (timeOfDay === 'evening') return 'warm golden-hour outdoor light';
-    return 'soft ambient street lighting at night';
+    return 'warm golden-hour outdoor light';
   }
-  if (timeOfDay === 'night') return 'soft warm indoor lamp light';
   if (timeOfDay === 'evening') return 'warm indoor evening light';
   return 'natural soft indoor daylight';
 }
@@ -86,9 +96,9 @@ function deriveLocationProps(event: TimelineEventV3): string[] {
   return props;
 }
 
-function deriveEnvironmentMood(event: TimelineEventV3, timeOfDay: string): string {
+function deriveEnvironmentMood(event: TimelineEventV3, timeOfDay: string, clockIso = event.timestamp): string {
   if (event.environment_mood?.trim()) return event.environment_mood.trim();
-  const slot = buildWorldRhythmSlot(event.timestamp);
+  const slot = buildWorldRhythmSlot(clockIso);
   const parts: string[] = [];
   if (timeOfDay === 'morning') parts.push('morning calm');
   else if (timeOfDay === 'afternoon') parts.push('soft daytime focus');
@@ -118,14 +128,24 @@ function formatLocationWithCity(location: string, city?: string): string {
 
 export function buildConsumptionSceneFromEvent(
   source: TimelineEventV3,
-  options?: { continuityRelation?: string },
+  options?: { continuityRelation?: string; observeAtIso?: string },
 ): TimelineConsumptionScene {
   const { event, city } = projectEpisode(source);
-  const timeOfDay = inferTimeOfDay(event.timestamp);
+  let observedLocal: string | undefined;
+  if (options?.observeAtIso) {
+    const obsMs = Date.parse(options.observeAtIso);
+    const evtMs = Date.parse(event.timestamp);
+    if (Number.isFinite(obsMs) && (!Number.isFinite(evtMs) || obsMs >= evtMs)) {
+      observedLocal = formatTimestampInTimeZone(new Date(obsMs), event.timezone).now;
+    }
+  }
+  const clockIso = observedLocal ?? event.timestamp;
+  const slot = buildWorldRhythmSlot(clockIso, city?.country_code, event.timezone);
+  const timeOfDay = inferTimeOfDay(clockIso, slot?.season);
   const lightingHint = deriveLightingHint(event, timeOfDay);
   const framingHint = deriveFramingHint(event);
   const locationProps = deriveLocationProps(event);
-  const environmentMood = deriveEnvironmentMood(event, timeOfDay);
+  const environmentMood = deriveEnvironmentMood(event, timeOfDay, clockIso);
   const socialContext = deriveSocialContext(event);
   const summary = `${event.location}，${event.action}（穿着：${event.appearance.replace(/[。.!！]+$/, '')}，情绪：${event.emotion_primary}）`;
 
@@ -140,8 +160,10 @@ export function buildConsumptionSceneFromEvent(
     time_of_day: timeOfDay,
     summary,
     ...(city ? { city: city.city, city_id: city.id, city_selector: city.selector } : {}),
+    ...(slot?.season ? { season: slot.season } : {}),
     calendar_date: event.local_date,
     local_timestamp: event.timestamp,
+    ...(observedLocal ? { observed_timestamp: observedLocal } : {}),
     timezone: event.timezone,
     activity_mode: event.activity_mode,
     ...(options?.continuityRelation ? { continuity_relation: options.continuityRelation } : {}),
@@ -194,9 +216,11 @@ export function buildPresentConsumptionView(params: {
   event: TimelineEventV3;
   continuity?: { judged: boolean; is_continuing: boolean; reason?: string };
   continuityRelation?: string;
+  observeAtIso?: string;
 }): TimelineConsumptionView {
   const scene = buildConsumptionSceneFromEvent(params.event, {
     continuityRelation: params.continuityRelation,
+    observeAtIso: params.observeAtIso,
   });
   const selfieReady = buildSelfieReadyFromScene(scene);
 

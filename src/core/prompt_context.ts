@@ -2,6 +2,7 @@ import { resolveHome } from '../geography';
 import { verifiedEpisode } from './scene_city';
 import { TimelineEventV3 } from '../lib/types';
 import { PersonaContractV1 } from '../persona/persona_contract';
+import { isEventActiveAt } from '../storage/timeline_event_store';
 import { buildWorldRhythmSlot } from './world_rhythm';
 import { buildConsumptionSceneFromEvent, buildSelfieReadyFromScene } from './consumption_view';
 import { ConversationStickinessContext } from './conversation_context';
@@ -36,7 +37,7 @@ export function buildStaticTimelineSystemGuidance(): string {
     '3. 决定执行用户明确提出的地点或活动变更时，调用 timeline_transition。先读提交结果再回答。仅讨论可能性时不写入。',
     '4. 询问更早的历史记忆或需要细化长持续宏观事件时才调用 timeline_resolve。',
     '5. 若某段过去时间没有记忆且处于深夜睡眠窗或空窗，自然表达“记不太清了”，不要编造违背节律或人设的剧情。',
-    '6. 单纯拍照、换镜头、改构图或为照片换装不改变真实状态。拍照工具自行读取当前场景或回忆，无需提前查询。用户同时要求真实切换场景时先完成 timeline_transition，按新事件拍摄。',
+    '6. 单纯讨论拍照、换镜头、改构图或为照片换装不改变真实状态；仅在用户要求真实切换场景时先通过 timeline_transition 提交变更。',
     '7. 城市只取该场景的 city_selector。常住地不代表当前地点，不用它补旅行或历史场景。城市不确定时省略城市和地标，用户指定的城市有歧义时先确认。',
     '8. 只记录你自己已接受的行动。用户自己的行踪、讨论、愿望、想象不改变你的位置。接受出行时用 timeline_transition 的 operation 记录出发，go_shopping+placeName 去商场、go_home 回家、travel+city 去外地。未到达时保持在途，抵达由时间线推进。不要把出行当迁居。',
     '9. 到店后试穿用 try_on+item，换色也要重新提交。归还后出店用 leave_shop。试穿或拍照不等于购买，只有实际结账用 buy，价格未知就留空。',
@@ -78,14 +79,17 @@ export function buildDynamicTimelinePromptContext(input: PromptTimelineContextIn
       (trip.phase === 'arrived' ? ' | city=' + trip.destination : ''));
   }
   if (activeInstant) {
-    const scene = buildConsumptionSceneFromEvent(activeInstant);
+    const scene = buildConsumptionSceneFromEvent(activeInstant, { observeAtIso: nowIso });
     const selfieReady = buildSelfieReadyFromScene(scene);
     lines.push('status: active_instant');
     const fields = [
       'event_id=' + activeInstant.event_id, 'location=' + scene.location,
       'activity=' + scene.activity, 'appearance=' + scene.appearance,
       'emotion=' + selfieReady.emotion, 'time_of_day=' + scene.time_of_day,
-      'local_timestamp=' + scene.local_timestamp, 'timezone=' + scene.timezone,
+      scene.season && 'season=' + scene.season,
+      'local_timestamp=' + scene.local_timestamp,
+      scene.observed_timestamp && 'observed_timestamp=' + scene.observed_timestamp,
+      'timezone=' + scene.timezone,
       scene.city_selector && 'city_selector=' + scene.city_selector,
       scene.city_id && 'city_id=' + scene.city_id,
       scene.place && 'place=' + scene.place.name,
@@ -111,10 +115,14 @@ export function buildDynamicTimelinePromptContext(input: PromptTimelineContextIn
   }
 
   if (recentEvents.length > 0) {
+    const nowMs = Date.parse(nowIso);
     lines.push('recent_72h_events:');
     for (const evt of recentEvents.slice(-8)) {
+      const displayStatus = Number.isFinite(nowMs) && evt.status === 'active' && !isEventActiveAt(evt, nowMs)
+        ? 'completed'
+        : evt.status;
       lines.push(
-        `- [${evt.timestamp}] (${evt.status}) @ ${evt.location}: ${evt.action} | 穿着:${evt.appearance} | 情绪:${evt.emotion_primary}`,
+        `- [${evt.timestamp}] (${displayStatus}) @ ${evt.location}: ${evt.action} | 穿着:${evt.appearance} | 情绪:${evt.emotion_primary}`,
       );
     }
   } else {

@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { resolveHome } from '../geography';
 import * as path from 'node:path';
+import { inferTimeOfDay } from '../core/consumption_view';
+import { buildWorldRhythmSlot } from '../core/world_rhythm';
 import { computeFingerprint } from '../lib/fingerprint';
 import { formatDate, formatTimestampInTimeZone, parseTimestampParts } from '../lib/time-utils';
 import { ActivityMode } from '../lib/timeline_semantics';
@@ -89,6 +91,29 @@ export function extractPersonaLifecycleEvent(result: unknown): PersonaLifecycleE
   };
 }
 
+const OUTDOOR_OR_OUTING_HABIT_RE = /(?:出门|外出|去[^\s，。]*?(?:运河|河边|江边|湖边|海边|公园|街|市场|店|咖啡馆|展|市集|商场|散步|慢走|跑步|快走|外勤)|沿[着]?[^\s，。]*?(?:散步|慢走|吹风)|户外|街边|室外|通勤|外勤|逛街|买菜|老街面馆|约熟人|碰面)|\b(?:go\s+out|head\s+out|walk\s+along|stroll|jog|run\s+outside|outdoor|park|canal|riverside|beach|street|cafe|coffee\s+shop|market|commute|errands|shopping|noodle\s+shop|meet\s+friends)\b/i;
+
+function pickIndoorRhythmAction(candidates: readonly string[] | undefined, fallback: string): string {
+  if (!Array.isArray(candidates)) return fallback;
+  const indoor = candidates.find((item) => {
+    const trimmed = item?.trim();
+    return Boolean(trimmed) && !OUTDOOR_OR_OUTING_HABIT_RE.test(trimmed);
+  });
+  return indoor?.trim() || fallback;
+}
+
+function sanitizeInitialLocationForTime(location: string, isNight: boolean): string {
+  if (!isNight) return location;
+  const cleaned = location
+    .replace(/[，,]?\s*白天[^，。；;]*?(?=[，。；;]|$)/g, '')
+    .replace(/,?\s*\b(?:during\s+the\s+day|in\s+the\s+daytime|by\s+day|daytime\s+sunlight|sunlight\s+pours?\s+in)\b[^,.;]*/gi, '')
+    .replace(/[，,]{2,}/g, '，')
+    .replace(/^[\s，,]+/, '')
+    .replace(/[，,]\s*([。；;.]|$)/g, '$1')
+    .trim();
+  return cleaned || location;
+}
+
 function chooseInitialSceneForHour(
   hour: number,
   rhythm?: {
@@ -100,7 +125,7 @@ function chooseInitialSceneForHour(
 ): { action: string; activityMode: ActivityMode; emotion: string; durationMinutes: number } {
   if (hour >= 0 && hour < 6) {
     return {
-      action: rhythm?.late_night_bias?.[0] || '在安静的夜色里歇着、准备休息',
+      action: pickIndoorRhythmAction(rhythm?.late_night_bias, '在安静的夜色里歇着、准备休息'),
       activityMode: 'rest',
       emotion: '安静',
       durationMinutes: 90,
@@ -108,7 +133,7 @@ function chooseInitialSceneForHour(
   }
   if (hour >= 6 && hour < 12) {
     return {
-      action: rhythm?.morning_bias?.[0] || '刚整理好早上的节奏，慢慢开启新的一天',
+      action: pickIndoorRhythmAction(rhythm?.morning_bias, '刚整理好早上的节奏，慢慢开启新的一天'),
       activityMode: 'leisure',
       emotion: '清醒',
       durationMinutes: 75,
@@ -116,14 +141,14 @@ function chooseInitialSceneForHour(
   }
   if (hour >= 12 && hour < 18) {
     return {
-      action: rhythm?.afternoon_bias?.[0] || '在熟悉的空间里处理手头的事、顺便透透气',
+      action: pickIndoorRhythmAction(rhythm?.afternoon_bias, '在熟悉的空间里处理手头的事、顺便透透气'),
       activityMode: 'leisure',
       emotion: '平静',
       durationMinutes: 90,
     };
   }
   return {
-    action: rhythm?.evening_bias?.[0] || '在暖灯下放松下来，享受晚间的个人时间',
+    action: pickIndoorRhythmAction(rhythm?.evening_bias, '在暖灯下放松下来，享受晚间的个人时间'),
     activityMode: 'leisure',
     emotion: '放松',
     durationMinutes: 75,
@@ -173,7 +198,10 @@ export async function handlePersonaLifecycleAfterToolCall(deps: {
   const previousCity = resolveHome(contract.identity);
   const compatible = !contract.identity.home_city || previousCity?.id === city?.id;
   const environment = lifecycle.base_environment || (compatible && contract.identity.base_environment);
-  const location = home.home_city && !city ? '家中' : environment || '家中';
+  const slot = buildWorldRhythmSlot(now, city?.country_code ?? home.home_country, timezone);
+  const isNight = inferTimeOfDay(now, slot?.season) === 'night';
+  const rawLocation = home.home_city && !city ? '家中' : environment || '家中';
+  const location = sanitizeInitialLocationForTime(rawLocation, isNight);
   const appearance = lifecycle.default_home_style || contract.appearance.default_home_style || '舒适日常居家服';
   const scene = chooseInitialSceneForHour(hour, contract.rhythm);
   // A retried hook may run after reload or at another local time. Reuse the

@@ -29,8 +29,13 @@ function imageProvider(home) {
 export async function verifyPhotoGateway(settings, deviceIdentity, mode) {
   const { paths, hostRoot, selfie } = settings;
   const linked = mode !== 'standalone';
+  const hasStella = mode !== 'timelineOnly';
   const journey = mode === 'journey' || mode === 'jump';
-  const ids = linked ? [TIMELINE, STELLA, ...(paths[PERSONA] && mode !== 'duo' ? [PERSONA] : [])] : [STELLA];
+  const ids = mode === 'timelineOnly'
+    ? [TIMELINE]
+    : linked
+      ? [TIMELINE, STELLA, ...(paths[PERSONA] && mode !== 'duo' ? [PERSONA] : [])]
+      : [STELLA];
   if (mode === 'reversed') ids.reverse();
   let dir, clock, workspace;
   const time = iso => fs.writeFileSync(clock, iso);
@@ -38,7 +43,7 @@ export async function verifyPhotoGateway(settings, deviceIdentity, mode) {
     const log = path.join(dir, 'calls.jsonl');
     return fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : [];
   };
-  return runGatewayE2e(hostRoot, selfie, process.execPath, STELLA, {
+  return runGatewayE2e(hostRoot, hasStella ? selfie : paths[TIMELINE], process.execPath, hasStella ? STELLA : TIMELINE, {
     deviceIdentity, clock: true,
     configure(config, env) {
       workspace = config.agents.defaults.workspace;
@@ -65,9 +70,11 @@ export async function verifyPhotoGateway(settings, deviceIdentity, mode) {
       config.plugins.load.paths = [...ids.map(id => roots[id]), dir];
       config.tools.alsoAllow = ids;
       config.plugins.entries[provider] = { enabled: true };
-      config.plugins.entries[STELLA] = { enabled: true, config: linked ? { model: 'unused/bad' } : {} };
+      if (hasStella) {
+        config.plugins.entries[STELLA] = { enabled: true, config: explicit ? { model } : {} };
+      }
       if (linked) config.plugins.entries[TIMELINE] = { enabled: true, hooks: { allowPromptModification: true,
-        allowConversationAccess: true }, config: { enableAsyncExtraction: true, selfie: { enabled: true, ...(explicit && { model }) } } };
+        allowConversationAccess: true }, config: { enableAsyncExtraction: true } };
       if (ids.includes(PERSONA)) config.plugins.entries[PERSONA] = settings.entry ?? { enabled: true };
       config.skills = { entries: { [STELLA]: { enabled: false, config: { model: 'unused/legacy' } } } };
     },
@@ -78,10 +85,20 @@ export async function verifyPhotoGateway(settings, deviceIdentity, mode) {
         const live = await sendChat(MAIN, text);
         const main = mock.requests.slice(start).filter(req => req.kind === 'main');
         assert.ok(main.length, 'Chat did not reach the mock with its normal tool set');
-        assert.equal(main[0].available.filter(name => name === 'stella_selfie').length, 1, JSON.stringify(main[0].available));
+        if (hasStella) {
+          assert.equal(main[0].available.filter(name => name === 'stella_selfie').length, 1, JSON.stringify(main[0].available));
+        } else {
+          assert.equal(main[0].available.includes('stella_selfie'), false, JSON.stringify(main[0].available));
+          assert.doesNotMatch(main[0].systemText, /stella_selfie|拍照工具自行读取/);
+        }
         assert.deepEqual(main.flatMap(r => r.toolCalls), actions.map(a => a.name));
         return live;
       };
+      if (mode === 'timelineOnly') {
+        await turn('我在家休息。', move({ city: '上海', location: '家中客厅', action: '休息',
+          mode: 'interrupt', activityMode: 'domestic', appearance: '浅灰家居服' }));
+        return { timelineOnly: true, stellaSelfieExposed: false };
+      }
       const scene = async () => (await invoke(MAIN, 'timeline_resolve', { query: '现在', mode: 'read_only_fast' })).result.consumption.scene;
       if (journey) {
         return checkJourney({ turn, scene, invoke, workspace, session: MAIN, time, calls, mock, jump: mode === 'jump' });

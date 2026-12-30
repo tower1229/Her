@@ -123,4 +123,26 @@ describe('parsePersonaProfileMarkdown', () => {
     expect(parsed.raw_text).toBe('');
     expect(parsed.parse_warnings).toEqual([]);
   });
+
+  it('matches the shared PERSONA_PROFILE.md golden conformance fixture', () => {
+    const golden = JSON.parse(
+      fs.readFileSync(path.join(__dirname, 'fixtures', 'persona-profile-golden.json'), 'utf8'),
+    );
+    const parsed = parsePersonaProfileMarkdown(golden.markdown);
+    expect(parsed.found).toBe(true);
+    expect(parsed.parse_warnings).toEqual([]);
+    expect(parsed.sections.meta?.home_city).toBe(golden.expected.home_city);
+    expect(parsed.sections.meta?.home_city_id).toBe(golden.expected.home_city_id);
+    expect(parsed.sections.meta?.home_timezone).toBe(golden.expected.home_timezone);
+    expect(parsed.sections.identity?.display_name).toBe(golden.expected.display_name);
+    expect(parsed.sections.identity?.base_environment).toBe(golden.expected.base_environment);
+    expect(parsed.sections.identity?.common_zones).toEqual(golden.expected.common_zones);
+    expect(parsed.sections.soul?.aesthetic_bias).toBe(golden.expected.aesthetic_bias);
+    expect(parsed.sections.soul?.closeness_preference).toBe(golden.expected.closeness_preference);
+    expect(parsed.sections.stable_memory?.long_term_habits).toEqual(golden.expected.long_term_habits);
+    expect(parsed.sections.daily_rhythm_tendencies?.evening_bias).toEqual(golden.expected.evening_bias);
+    expect(parsed.sections.appearance_tendencies?.default_home_style).toBe(golden.expected.default_home_style);
+    expect(parsed.sections.appearance_tendencies?.style_constraints).toEqual(golden.expected.style_constraints);
+    expect(parsed.sections.scene_anchors?.plausible_locations).toEqual(golden.expected.plausible_locations);
+  });
 });

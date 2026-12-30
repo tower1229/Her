@@ -47,12 +47,13 @@ export async function checkSelfie(settings, host, init, advance) {
   const cityData = dir => fs.readFileSync(path.join(dir, 'assets', 'cities.json'), 'utf8').replaceAll('\r\n', '\n');
   for (const dir of Object.values(settings.paths)) assert.ok(cityData(dir) === cityData(bundle), 'City catalog divergence');
   const { photoScene } = load('./dist/scripts/photo-scene.js');
+  const { photoPrompt } = load('./dist/scripts/photo-city.js');
   const { readPersonaVisualStyle } = load('./dist/scripts/persona-style.js');
-  const { prepareChat, releaseReferences } = load('./dist/scripts/chat.js');
   const { generateForPlugin } = load('./dist/scripts/plugin.js');
   const workspace = host.ctx.workspaceDir;
   const style = () => readPersonaVisualStyle(workspace);
-  const { agent, calls, api, state } = await imageFixture(settings, workspace);
+  const { calls, api } = await imageFixture(settings, workspace);
+  api.config = { agents: { defaults: { mediaModels: { image: { primary: 'google/gemini-3-pro-image' } } } } };
   const snapshot = async () => ({
     count: JSON.parse(await host.command('timeline')).recent_count,
     identity: read('IDENTITY.md'), profile: read(profile), user: read('USER.md'), memory: read('MEMORY.md'),
@@ -144,20 +145,12 @@ export async function checkSelfie(settings, host, init, advance) {
     shot.visual.lighting + ', ' + shot.visual.props[0] + '.';
   const caption = '配文只留在当前对话。';
   const request = { ...base, prompt, geography: shot.geography };
-  const prepared = prepareChat({ ...request, caption }, state);
-  try {
-    assert.equal(prepared.caption, caption);
-    assert.equal(prepared.toolInput.prompt, prompt + '\nCity setting: Kyoto, JP.');
-    assert.ok(!JSON.stringify(prepared.toolInput).includes(caption));
-    assert.deepEqual(fs.readFileSync(prepared.toolInput.images[0]), png);
-    const generated = await plugin(request);
-    assert.equal(generated.ok, true, JSON.stringify(generated.error));
-    assert.deepEqual(generated.image.buffer, png);
-    assert.deepEqual(calls, [prepared.toolInput.prompt]);
-  } finally {
-    assert.equal(releaseReferences(agent, prepared.referenceToken).released, true);
-  }
-  assert.ok(!fs.existsSync(prepared.toolInput.images[0]));
+  assert.equal(photoPrompt(prompt, shot.geography), prompt + '\nCity setting: Kyoto, JP.');
+  assert.ok(!JSON.stringify(request).includes(caption));
+  const generated = await plugin(request);
+  assert.equal(generated.ok, true, JSON.stringify(generated.error));
+  assert.deepEqual(generated.image.buffer, png);
+  assert.deepEqual(calls, [prompt + '\nCity setting: Kyoto, JP.']);
   assert.deepEqual(await snapshot(), beforePhoto);
   assert.equal(style().home_city, 'Seattle');
 
@@ -182,7 +175,7 @@ export async function checkSelfie(settings, host, init, advance) {
   const outing = await change({ appearanceChangeReason: 'formal_outing', city: 'US/NE/Hastings' });
   assert.equal(outing.photo.visual.appearance, style().default_outing_style);
   assert.equal((await plugin({ prompt: 'Portrait', geography: { source: 'timeline', city: '虚构城' } })).ok, true);
-  assert.deepEqual(calls, [prepared.toolInput.prompt, 'Portrait']);
+  assert.deepEqual(calls, [prompt + '\nCity setting: Kyoto, JP.', 'Portrait']);
   assert.equal(read('USER.md'), before.user);
   assert.equal(read('MEMORY.md'), before.memory);
   return { selfie: { verifiedHome: true, travel: true, macro: true, relocation: true,

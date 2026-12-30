@@ -211,4 +211,163 @@ describe('handlePersonaLifecycleAfterToolCall (HER-6)', () => {
       fs.rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  it('skips outdoor rhythm habits, strips daytime clauses at night, and isolates pre-rebuild events from recent/history scans', async () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'her-rebuild-isolation-'));
+    try {
+      fs.mkdirSync(path.join(ws, 'persona'), { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'persona', 'PERSONA_PROFILE.md'),
+        [
+          '# PERSONA_PROFILE',
+          '',
+          '## Meta',
+          '- schema_version: 1.0',
+          '- home_city: 无锡',
+          '- home_country: 中国',
+          '- home_timezone: Asia/Shanghai',
+          '',
+          '## Identity',
+          '- base_environment: 江苏省无锡市老城区一处带斜屋顶的采光阁楼，木质长桌靠窗摆放，白天能看见屋檐树影与运河方向的天光，室内划分出裁剪工作区和窗边小憩角。',
+          '',
+          '## Daily Rhythm Tendencies',
+          '- evening_bias:',
+          '  - 收工后习惯去运河边慢走吹风，把白天的琐碎情绪散一散',
+          '  - 晚饭偏爱老街面馆',
+          '',
+          '## Appearance Tendencies',
+          '- default_home_style: 宽松柔软的水洗棉T恤或旧亚麻衬衫配阔腿棉裤',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const store = new TimelineEventStore(createInMemoryKeyedStoreV2<TimelineEventV3>());
+      // Seed a prior persona's expired Chongqing event from yesterday
+      await store.putEvent({
+        schema_version: '3.0',
+        event_id: 'evt-old-chongqing',
+        timestamp: '2026-12-28T20:02:59+08:00',
+        local_date: '2026-12-28',
+        timezone: 'Asia/Shanghai',
+        location: '家中客厅 · 重庆市 · 老街',
+        city: '重庆',
+        city_id: 'CN-500000',
+        action: '在暖灯下放松下来',
+        activity_mode: 'leisure',
+        appearance: '燕麦色卫衣',
+        emotion_primary: '放松',
+        estimated_duration_minutes: 75,
+        status: 'active',
+        source: 'explicit_transition',
+        confidence: 0.9,
+        fingerprint: 'fp-old-cq',
+      });
+
+      const rebuilt = await handlePersonaLifecycleAfterToolCall({
+        event: {
+          toolName: 'persona_rebuild_managed_profile',
+          result: {
+            details: {
+              ok: true,
+              lifecycle_event: {
+                protocol: PERSONA_LIFECYCLE_PROTOCOL,
+                action: 'rebuilt',
+                revision: 5,
+                workspace_dir: ws,
+                agent_id: 'main',
+                home_city: '无锡',
+                home_city_id: 'CN-320200',
+                home_country: '中国',
+                home_timezone: 'Asia/Shanghai',
+                base_environment: '江苏省无锡市老城区一处带斜屋顶的采光阁楼，木质长桌靠窗摆放，白天能看见屋檐树影与运河方向的天光，室内划分出裁剪工作区和窗边小憩角。',
+                default_home_style: '宽松柔软的水洗棉T恤或旧亚麻衬衫配阔腿棉裤',
+              },
+            },
+          },
+        },
+        workspaceDir: ws,
+        eventStore: store,
+        now: () => new Date('2026-12-29T12:36:25.952Z'), // 20:36:25 +08:00
+      });
+
+      expect(rebuilt.handled).toBe(true);
+      const seeded = await store.getEventById(rebuilt.eventId!);
+      expect(seeded?.action).toBe('在暖灯下放松下来，享受晚间的个人时间');
+      expect(seeded?.location).not.toContain('白天');
+      expect(seeded?.location).toContain('采光阁楼');
+
+      // Recent window and keyword search must NOT leak the pre-rebuild Chongqing event
+      const window = await store.listRecentWindow('2026-12-29T20:44:00+08:00', 72);
+      expect(window.recentEvents.map((e) => e.event_id)).toEqual([rebuilt.eventId]);
+      expect(await store.queryEvents({ keyword: '重庆' })).toEqual([]);
+      // Direct ID lookup remains auditable
+      expect((await store.getEventById('evt-old-chongqing'))?.city).toBe('重庆');
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('filters English outdoor evening habits and strips English daytime clauses at night', async () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'her-en-night-'));
+    try {
+      fs.mkdirSync(path.join(ws, 'persona'), { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'persona', 'PERSONA_PROFILE.md'),
+        [
+          '# PERSONA_PROFILE',
+          '',
+          '## Meta',
+          '- schema_version: 1.0',
+          '- home_city: Seattle',
+          '- home_country: US',
+          '- home_timezone: America/Los_Angeles',
+          '',
+          '## Identity',
+          '- base_environment: A quiet wooden loft studio, during the day bright sunlight pours in over the desk, with a cozy reading corner.',
+          '',
+          '## Daily Rhythm Tendencies',
+          '- evening_bias:',
+          '  - Stroll along the riverside park after work',
+          '  - Brew chamomile tea and sketch quietly at the desk',
+          '',
+          '## Appearance Tendencies',
+          '- default_home_style: Soft wool sweater and lounge pants',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const store = new TimelineEventStore(createInMemoryKeyedStoreV2<TimelineEventV3>());
+      const seeded = await handlePersonaLifecycleAfterToolCall({
+        event: {
+          toolName: 'persona_commit_initialization',
+          result: {
+            details: {
+              ok: true,
+              lifecycle_event: {
+                protocol: PERSONA_LIFECYCLE_PROTOCOL,
+                action: 'initialized',
+                revision: 1,
+                workspace_dir: ws,
+                agent_id: 'main',
+                home_timezone: 'America/Los_Angeles',
+              },
+            },
+          },
+        },
+        workspaceDir: ws,
+        eventStore: store,
+        now: () => new Date('2026-12-30T04:30:00Z'), // 20:30 PST (winter night)
+      });
+
+      expect(seeded.handled).toBe(true);
+      const evt = await store.getEventById(seeded.eventId!);
+      expect(evt?.action).toBe('Brew chamomile tea and sketch quietly at the desk');
+      expect(evt?.location).not.toMatch(/during the day|sunlight/i);
+      expect(evt?.location).toContain('quiet wooden loft studio');
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });

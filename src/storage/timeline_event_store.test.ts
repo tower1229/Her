@@ -144,4 +144,32 @@ describe('TimelineEventStore on openKeyedStoreV2 (TC-04 & TC-05.4)', () => {
     expect(trunc.event?.status).toBe('truncated');
     expect(trunc.event?.estimated_duration_minutes).toBe(26);
   });
+
+  it('keeps epoch_start_iso monotonic so an older out-of-order rebuild cannot roll it backwards', async () => {
+    const backend = createInMemoryKeyedStoreV2<TimelineRow>();
+    const store = new TimelineEventStore(backend, 'mono:');
+    const newer = makeEvent({
+      event_id: 'evt-rebuild-new',
+      timestamp: '2026-12-29T20:30:00+08:00',
+      local_date: '2026-12-29',
+      location: '新阁楼',
+      fingerprint: 'fp-new',
+    });
+    const older = makeEvent({
+      event_id: 'evt-rebuild-old',
+      timestamp: '2026-12-28T10:00:00+08:00',
+      local_date: '2026-12-28',
+      location: '旧居',
+      fingerprint: 'fp-old',
+    });
+
+    await store.commitScene(newer, 'rebuild', newer.timestamp);
+    const epochAfterNewer = await backend.lookup('mono:epoch_start_iso');
+    expect(epochAfterNewer).toBe('2026-12-29T12:30:00.000Z');
+
+    await store.commitScene(older, 'rebuild', newer.timestamp);
+    expect(await backend.lookup('mono:epoch_start_iso')).toBe('2026-12-29T12:30:00.000Z');
+    const win = await store.listRecentWindow('2026-12-29T20:40:00+08:00', 72);
+    expect(win.recentEvents.map((e) => e.event_id)).toEqual(['evt-rebuild-new']);
+  });
 });

@@ -70,14 +70,16 @@ function parseStructuredSection(
       list = undefined;
       continue;
     }
-    const nested = line.match(/^\s{2,}-\s+(.+)$/)?.[1];
+    const nested = line.match(/^\s{2,}[-*]\s+(.+)$/)?.[1];
     if (nested && list) {
       list.push(nested.trim());
       continue;
     }
 
     list = undefined;
-    const match = yaml ? line.match(/^([A-Za-z0-9_ -]+):\s*(.*)$/) : line.match(/^- ([^:]+):\s*(.*)$/);
+    const match = yaml
+      ? line.match(/^([A-Za-z0-9_ -]+):\s*(.*)$/)
+      : line.match(/^\s*[-*]\s+(?:\*{1,2})?([^:*]+?)(?:\*{1,2})?:\*{0,2}\s*(.*)$/);
     const key = normalizeEntryKey(match?.[1] ?? '');
     if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') {
       const kind = yaml ? 'YAML line' : 'line';

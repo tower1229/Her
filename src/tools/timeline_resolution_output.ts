@@ -80,6 +80,7 @@ function consumptionFor(result: Resolution, details: ResolutionDetails): Timelin
   return buildPresentConsumptionView({
     ...query, event: result.event,
     sourceType: result.mode === 'generated_new' ? 'generated' : 'canon',
+    ...(preset === 'now' ? { observeAtIso: details.anchor.now } : {}),
     ...(fast ? {
       timeInterpretation: 'Current active timeline event reused with zero LLM calls.',
       continuity: { judged: true, is_continuing: true, reason: 'Within active estimated duration window.' },

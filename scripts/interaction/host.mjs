@@ -124,7 +124,8 @@ export async function initialize(host, draft, legacyDraft, choices, city = 'CN/ä
     const { result } = await tool('persona_interview_advance', { action, ...fields });
     return result.state;
   };
-  const answers = readProducedFields((legacyDraft ?? draft).projections['USER.md']);
+  const projections = (legacyDraft ?? draft).projections;
+  const answers = readProducedFields(projections.user ?? projections['USER.md']);
   let state;
   if (legacyDraft) {
     await interview('set_human_mbti', { human_mbti: 'INTJ' });
@@ -138,18 +139,22 @@ export async function initialize(host, draft, legacyDraft, choices, city = 'CN/ä
       user_facts: { name: 'Lin', call_them: 'Lin', pronouns: 'he/him', timezone: 'Asia/Shanghai' },
     });
   } else {
-    const [first, follow] = choices;
-    const select = (question, choice) => interview('choose', { question, choice });
-    if ((await interview('status')).step === 0) await select('overwrite', 'A');
-    await select('type', 'INTJ');
-    await select('partner', 'A');
-    await select('gender', 'B');
-    await select('name', 'Iris');
-    await select('age_group', '27');
-    await select('first_need_when_distressed', first);
-    if (follow) await select(({ A: 'closeness_preference', B: 'pacing', C: 'expressiveness' })[first], follow);
-    await select('address', 'B');
-    state = await select('preview', 'A');
+    const initial = await interview('status');
+    if (initial.step === 0) await interview('confirm_overwrite', { confirmed: true });
+    await interview('set_human_mbti', { human_mbti: 'INTJ' });
+    await interview('set_gender', { gender: 'Female' });
+    await interview('set_name', { persona_name: 'Iris' });
+    await interview('set_age', { persona_age: 27 });
+    let latestStep = 6;
+    for (const [support_field, support_value] of Object.entries(answers)) {
+      const next = await interview('set_support_mode', { support_field, support_value });
+      latestStep = next.step;
+    }
+    if (latestStep === 6) {
+      await interview('set_support_mode', { skip_remaining: true });
+    }
+    await interview('set_user_facts', { user_facts: { pronouns_asked: true } });
+    state = await interview('confirm_preview', { confirmed: true });
     assert.deepEqual(state.support_reception_mode, answers);
     assert.ok(Object.keys(answers).length <= 2);
   }

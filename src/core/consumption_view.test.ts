@@ -83,4 +83,64 @@ describe('consumption_view — Stella-Selfie visual contract (TC-09)', () => {
     expect(defaultDurationForActivityMode('sleep')).toBe(420);
     expect(defaultDurationForActivityMode('bath')).toBe(30);
   });
+
+  it('derives night indoor lamp lighting and winter season for a 20:36 December window scene', () => {
+    const winterNight: TimelineEventV3 = {
+      schema_version: '3.0',
+      event_id: 'evt-wuxi-night',
+      timestamp: '2026-12-29T20:36:25+08:00',
+      local_date: '2026-12-29',
+      timezone: 'Asia/Shanghai',
+      location: '带斜屋顶的采光阁楼，木质长桌靠窗摆放',
+      city: '无锡',
+      city_id: 'CN-320200',
+      action: '在暖灯下放松下来',
+      capture: { view: 'interior', mirror: 'unknown' },
+      activity_mode: 'leisure',
+      appearance: '柔软针织家居服',
+      emotion_primary: '放松',
+      estimated_duration_minutes: 75,
+      status: 'active',
+      source: 'explicit_transition',
+      confidence: 0.9,
+      fingerprint: 'fp-wuxi-night',
+    };
+    const scene = buildConsumptionSceneFromEvent(winterNight);
+    expect(scene.season).toBe('winter');
+    expect(scene.time_of_day).toBe('night');
+    expect(scene.lighting_hint).toContain('indoor lamp light');
+    expect(scene.lighting_hint).toContain('dark night');
+    expect(scene.lighting_hint).not.toMatch(/sunset|daylight/i);
+  });
+
+  it('uses observeAtIso for current time_of_day and night lighting when an active event crosses winter sunset', () => {
+    const afternoonStart: TimelineEventV3 = {
+      schema_version: '3.0',
+      event_id: 'evt-cross-sunset',
+      timestamp: '2026-12-29T17:20:00+08:00',
+      local_date: '2026-12-29',
+      timezone: 'Asia/Shanghai',
+      location: '家中客厅窗边',
+      city: '无锡',
+      city_id: 'CN-320200',
+      action: '在窗边看书',
+      capture: { view: 'interior', mirror: 'unknown' },
+      activity_mode: 'leisure',
+      appearance: '浅色针织衫',
+      emotion_primary: '平静',
+      estimated_duration_minutes: 180,
+      status: 'active',
+      source: 'explicit_transition',
+      confidence: 0.9,
+      fingerprint: 'fp-cross-sunset',
+    };
+    const scene = buildConsumptionSceneFromEvent(afternoonStart, {
+      observeAtIso: '2026-12-29T19:30:00+08:00',
+    });
+    expect(scene.local_timestamp).toBe('2026-12-29T17:20:00+08:00');
+    expect(scene.observed_timestamp).toBe('2026-12-29T19:30:00+08:00');
+    expect(scene.time_of_day).toBe('night');
+    expect(scene.lighting_hint).toContain('indoor lamp light');
+    expect(scene.lighting_hint).toContain('dark night');
+  });
 });

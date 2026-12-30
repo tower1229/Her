@@ -5,6 +5,10 @@ import type { OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
 import { PERSONA_CACHE_NAMESPACE } from '../persona/extract_legacy_persona_contract';
 import type { EngagementStateV3 } from '../engagement/engagement_state';
 
+jest.mock('openclaw/plugin-sdk/agent-scope-runtime', () => ({
+  listAgentIds: () => ['main'],
+}));
+
 jest.mock('openclaw/plugin-sdk/core', () => ({
   definePluginEntry: <T>(entry: T) => entry,
   KeyedAsyncQueue: class MockKeyedAsyncQueue {
@@ -31,6 +35,7 @@ function required<T>(value: T | undefined, name: string): T {
 
 interface RegisteredTool {
   name: string;
+  parameters?: unknown;
   execute(id: string, params: object): Promise<{ details: { ok: boolean; result?: { episodes: unknown[] } } }>;
 }
 
@@ -320,6 +325,8 @@ describe('openclaw_plugin_runtime v3 (TC-07.5 / TC-12.1)', () => {
         'after_tool_call',
         'agent_end',
         'before_prompt_build',
+        'before_tool_call',
+        'gateway_stop',
         'heartbeat_prompt_contribution',
         'message_received',
         'message_sent',
@@ -477,6 +484,231 @@ describe('openclaw_plugin_runtime v3 (TC-07.5 / TC-12.1)', () => {
       disabledMock.api.pluginConfig = { enablePromptTimelineContext: false };
       registerTimelineV3Plugin(disabledMock.api);
       expect(await disabledMock.hook('before_prompt_build')({ prompt: '你在干嘛', messages: [] }, { workspaceDir: ws })).toBeUndefined();
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('suppresses timeline guidance during persona interview, isolates sessions, avoids stale prompt locks, and honors interview_active', async () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'her-rt-persona-guard-'));
+    try {
+      const llmComplete = jest.fn(async () => ({ text: '{"has_new_event":false}' }));
+      const mock = createMockPluginApi(ws, llmComplete);
+      registerTimelineV3Plugin(mock.api);
+
+      const bpb = mock.hook('before_prompt_build');
+      const afterTool = mock.hook('after_tool_call');
+      const interviewCtx = { workspaceDir: ws, sessionKey: 'agent:main:dashboard:interview-1' };
+      const otherCtx = { workspaceDir: ws, sessionKey: 'agent:main:dashboard:normal-2' };
+
+      // 1. Start-of-message trigger suppresses ONLY the current turn (never locks session without a real tool call)
+      expect(await bpb({ prompt: '初始化人格', messages: [] }, interviewCtx)).toBeUndefined();
+      const withoutToolCall = (await bpb({ prompt: '你在干嘛', messages: [] }, interviewCtx)) as {
+        prependSystemContext?: string;
+      };
+      expect(withoutToolCall.prependSystemContext).toContain('[TIMELINE_V3_GUIDANCE]');
+
+      // 2. Casual mid-sentence mention does NOT suppress timeline
+      const casualMention = (await bpb({ prompt: '我昨天试过，初始化人格挺有意思的', messages: [] }, otherCtx)) as {
+        prependSystemContext?: string;
+      };
+      expect(casualMention.prependSystemContext).toContain('[TIMELINE_V3_GUIDANCE]');
+      // Her alone must never claim a photo tool automatically reads timeline
+      expect(casualMention.prependSystemContext).not.toContain('stella_selfie');
+      expect(casualMention.prependSystemContext).not.toContain('拍照工具自行读取');
+
+      // 3. Explicit interview_active=true from persona_interview_advance keeps short replies suppressed
+      await afterTool(
+        { toolName: 'persona_interview_advance', result: { details: { ok: true, interview_active: true, state: { active: true, step: 2 } } } },
+        interviewCtx,
+      );
+      for (const reply of ['a', 'intj', '27', '确认']) {
+        expect(await bpb({ prompt: reply, messages: [] }, interviewCtx)).toBeUndefined();
+      }
+      // Other session remains unaffected
+      const otherTurn = (await bpb({ prompt: '你在干嘛', messages: [] }, otherCtx)) as {
+        prependSystemContext?: string;
+      };
+      expect(otherTurn.prependSystemContext).toContain('[TIMELINE_V3_GUIDANCE]');
+
+      // 4. Failed commit keeps session suppressed while retrying
+      await afterTool(
+        { toolName: 'persona_commit_initialization', result: { details: { ok: false, interview_active: true, code: 'quality_gate_failed' } } },
+        interviewCtx,
+      );
+      expect(await bpb({ prompt: '继续', messages: [] }, interviewCtx)).toBeUndefined();
+
+      // 5. Explicit interview_active=false on successful commit immediately restores timeline prompt context
+      await afterTool(
+        { toolName: 'persona_commit_initialization', result: { details: { ok: true, interview_active: false } } },
+        interviewCtx,
+      );
+      const afterCommit = (await bpb({ prompt: '你在干嘛', messages: [] }, interviewCtx)) as {
+        prependSystemContext?: string;
+      };
+      expect(afterCommit.prependSystemContext).toContain('[TIMELINE_V3_GUIDANCE]');
+
+      // 6. Explicitly disabled persona-plugin prevents even single-turn prompt trigger suppression
+      const standaloneMock = createMockPluginApi(ws, llmComplete);
+      standaloneMock.api.config = {
+        ...standaloneMock.api.config,
+        plugins: { entries: { 'persona-plugin': { enabled: false } } },
+      };
+      registerTimelineV3Plugin(standaloneMock.api);
+      const standaloneTurn = (await standaloneMock.hook('before_prompt_build')({ prompt: '初始化人格', messages: [] }, interviewCtx)) as {
+        prependSystemContext?: string;
+      };
+      expect(standaloneTurn.prependSystemContext).toContain('[TIMELINE_V3_GUIDANCE]');
+
+      // re-enter active interview for remainder of test assertions below
+      await afterTool(
+        { toolName: 'persona_interview_advance', result: { details: { ok: true, interview_active: true } } },
+        interviewCtx,
+      );
+      expect(await bpb({ prompt: '继续', messages: [] }, interviewCtx)).toBeUndefined();
+      await afterTool(
+        { toolName: 'persona_commit_initialization', result: { details: { ok: true, interview_active: false } } },
+        interviewCtx,
+      );
+
+      // 6. Explicit /persona cancel also restores timeline immediately
+      expect(await bpb({ prompt: '/persona init', messages: [] }, interviewCtx)).toBeUndefined();
+      const afterCancel = (await bpb({ prompt: '/persona cancel', messages: [] }, interviewCtx)) as {
+        prependSystemContext?: string;
+      };
+      expect(afterCancel.prependSystemContext).toContain('[TIMELINE_V3_GUIDANCE]');
+
+      // 7. persona_interview_advance cancel/decline payload (ok: true without state) restores timeline immediately
+      await afterTool(
+        { toolName: 'persona_interview_advance', result: { details: { ok: true, state: { active: true, step: 0 } } } },
+        interviewCtx,
+      );
+      expect(await bpb({ prompt: '取消', messages: [] }, interviewCtx)).toBeUndefined();
+      await afterTool(
+        { toolName: 'persona_interview_advance', result: { details: { ok: true, message: 'Persona interview cancelled and cleared.' } } },
+        interviewCtx,
+      );
+      const afterToolCancel = (await bpb({ prompt: '你在干嘛', messages: [] }, interviewCtx)) as {
+        prependSystemContext?: string;
+      };
+      expect(afterToolCancel.prependSystemContext).toContain('[TIMELINE_V3_GUIDANCE]');
+
+      // 8. Transcript toolResult for cancel also overrides stale active state
+      await afterTool(
+        { toolName: 'persona_interview_advance', result: { details: { ok: true, state: { active: true, step: 0 } } } },
+        interviewCtx,
+      );
+      const afterTranscriptCancel = (await bpb({
+        prompt: '你在干嘛',
+        messages: [
+          { role: 'user', content: '初始化人格' },
+          { role: 'toolResult', toolName: 'persona_interview_advance', details: { ok: true, message: 'Persona interview cancelled and cleared.' } },
+        ],
+      }, interviewCtx)) as { prependSystemContext?: string };
+      expect(afterTranscriptCancel.prependSystemContext).toContain('[TIMELINE_V3_GUIDANCE]');
+
+      // 9. preflight failure keeps suppression active; interview_not_ready clears suppression
+      await afterTool(
+        { toolName: 'persona_interview_advance', result: { details: { ok: false, preflight: true, code: 'quality_gate_failed' } } },
+        interviewCtx,
+      );
+      expect(await bpb({ prompt: '再试一次', messages: [] }, interviewCtx)).toBeUndefined();
+      await afterTool(
+        { toolName: 'persona_interview_advance', result: { details: { ok: false, code: 'interview_not_ready' } } },
+        interviewCtx,
+      );
+      const afterNotReady = (await bpb({ prompt: '你在干嘛', messages: [] }, interviewCtx)) as {
+        prependSystemContext?: string;
+      };
+      expect(afterNotReady.prependSystemContext).toContain('[TIMELINE_V3_GUIDANCE]');
+
+      // 10. Re-triggering 初始化人格 in a session with an earlier completed commit suppresses only that turn until a tool call confirms active
+      const priorCompletedTranscript = [
+        { role: 'user', content: '初始化人格' },
+        { role: 'toolResult', toolName: 'persona_commit_initialization', details: { ok: true, interview_active: false } },
+      ];
+      expect(await bpb({ prompt: '初始化人格', messages: priorCompletedTranscript }, interviewCtx)).toBeUndefined();
+      const nextWithoutTool = (await bpb({ prompt: 'a', messages: [] }, interviewCtx)) as {
+        prependSystemContext?: string;
+      };
+      expect(nextWithoutTool.prependSystemContext).toContain('[TIMELINE_V3_GUIDANCE]');
+      await afterTool(
+        { toolName: 'persona_interview_advance', result: { details: { ok: true, interview_active: true } } },
+        interviewCtx,
+      );
+      expect(await bpb({ prompt: 'a', messages: [] }, interviewCtx)).toBeUndefined();
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('registers only identifier-safe, non-Python-keyword property keys in timeline tool schemas', () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'her-rt-schema-'));
+    const pythonKeywords = new Set([
+      'False', 'None', 'True', 'and', 'as', 'assert', 'async', 'await', 'break',
+      'class', 'continue', 'def', 'del', 'elif', 'else', 'except', 'finally', 'for',
+      'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal', 'not',
+      'or', 'pass', 'raise', 'return', 'try', 'while', 'with', 'yield',
+    ]);
+    const collectKeys = (schema: unknown, trail = '$', out: Array<{ key: string; path: string }> = []) => {
+      if (!schema || typeof schema !== 'object') return out;
+      const obj = schema as Record<string, unknown>;
+      if (obj.properties && typeof obj.properties === 'object') {
+        for (const [key, child] of Object.entries(obj.properties as Record<string, unknown>)) {
+          out.push({ key, path: `${trail}.${key}` });
+          collectKeys(child, `${trail}.${key}`, out);
+        }
+      }
+      if (obj.items) collectKeys(obj.items, `${trail}[]`, out);
+      for (const composite of ['anyOf', 'oneOf', 'allOf']) {
+        if (Array.isArray(obj[composite])) {
+          (obj[composite] as unknown[]).forEach((child, idx) => collectKeys(child, `${trail}.${composite}[${idx}]`, out));
+        }
+      }
+      return out;
+    };
+    try {
+      const mock = createMockPluginApi(ws, jest.fn(async () => ({ text: '{"has_new_event":false}' })));
+      registerTimelineV3Plugin(mock.api);
+      for (const factory of mock.tools) {
+        const tool = factory({ workspaceDir: ws });
+        const entries = collectKeys(tool.parameters, tool.name);
+        expect(entries.length).toBeGreaterThan(0);
+        for (const { key, path: keyPath } of entries) {
+          expect(key).toMatch(/^[A-Za-z_][A-Za-z0-9_]*$/);
+          expect(pythonKeywords.has(key)).toBe(false);
+          expect(keyPath).not.toContain('.md');
+        }
+      }
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('classifies empty-text and ECONNRESET agent_end extraction failures as transport_error', async () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'her-rt-transport-'));
+    try {
+      const llm = jest.fn()
+        .mockResolvedValueOnce({ text: '' })
+        .mockResolvedValueOnce({ text: '' })
+        .mockRejectedValueOnce(new Error('socket hang up ECONNRESET'))
+        .mockRejectedValueOnce(new Error('socket hang up ECONNRESET'));
+      const mock = createMockPluginApi(ws, llm);
+      registerTimelineV3Plugin(mock.api);
+      const agentEnd = mock.hook('agent_end');
+      const ctx = { workspaceDir: ws, agentId: 'main', sessionKey: 'agent:main:main' };
+      const messages = [
+        { role: 'user', content: '你现在在干嘛呀？' },
+        { role: 'assistant', content: '我在书房泡了杯热茶，准备画两张稿子。' },
+      ];
+
+      await agentEnd({ success: true, messages }, ctx);
+      expect(mock.api.logger.warn).toHaveBeenLastCalledWith('Timeline background extraction failed: transport_error');
+
+      await agentEnd({ success: true, messages }, ctx);
+      expect(mock.api.logger.warn).toHaveBeenLastCalledWith('Timeline background extraction failed: transport_error');
+      const warnCalls = (mock.api.logger.warn as jest.Mock).mock.calls.map((args) => String(args[0]));
+      expect(warnCalls.some((msg) => msg.includes('invalid_json'))).toBe(false);
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
     }

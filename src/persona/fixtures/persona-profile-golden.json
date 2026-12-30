@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "description": "Shared PERSONA_PROFILE.md golden conformance fixture verified across Zhuang-Yan, Her, and Stella-Selfie.",
+  "markdown": "# PERSONA_PROFILE\n\n## Meta\n- schema_version: 1.0\n- **home_city**: 无锡\n- home_city_id: CN-320200\n- home_area: 江苏省\n- home_country: CN\n- home_timezone: Asia/Shanghai\n\n## Identity\n- display_name: Lin\n- occupation_style: 独立服装打版师\n* base_environment: 带斜屋顶的采光阁楼\n- common_zones: [工作区, 窗边小憩角]\n\n## Soul\n- **aesthetic_bias**: 低饱和暖色与自然手工质感\n- closeness_preference: respectful\n\n## Stable Memory\n- long_term_habits:\n  - 晚间泡一杯温茶\n  * 睡前整理桌面\n\n## Daily Rhythm Tendencies\n- evening_bias:\n  - 在暖灯下画草图\n  * 沿运河散步\n- world_rhythm_constraints: {\"sleep\":{\"start\":\"23:30\",\"end\":\"07:00\"}}\n\n## Appearance Tendencies\n* default_home_style: 柔软米白针织家居服\n- default_outing_style: 浅卡其风衣与牛仔裤\n- style_constraints:\n  - 避免荧光色\n  * 保持面料垂坠感\n\n## Scene Anchors\n```yaml\nplausible_locations:\n  - 采光阁楼\n  - 街角面料铺\n```\n\n## Constraint Rules\n- avoid_patterns: [过度夸张语气]\n",
+  "expected": {
+    "home_city": "无锡",
+    "home_city_id": "CN-320200",
+    "home_city_selector": "CN/江苏省/无锡",
+    "home_timezone": "Asia/Shanghai",
+    "display_name": "Lin",
+    "occupation_style": "独立服装打版师",
+    "base_environment": "带斜屋顶的采光阁楼",
+    "common_zones": ["工作区", "窗边小憩角"],
+    "aesthetic_bias": "低饱和暖色与自然手工质感",
+    "closeness_preference": "respectful",
+    "long_term_habits": ["晚间泡一杯温茶", "睡前整理桌面"],
+    "evening_bias": ["在暖灯下画草图", "沿运河散步"],
+    "sleep_window": { "start": "23:30", "end": "07:00" },
+    "default_home_style": "柔软米白针织家居服",
+    "default_outing_style": "浅卡其风衣与牛仔裤",
+    "style_constraints": ["避免荧光色", "保持面料垂坠感"],
+    "plausible_locations": ["采光阁楼", "街角面料铺"]
+  }
+}

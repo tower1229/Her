@@ -17,9 +17,10 @@ function write(file: string, content: string) {
 
 describe('local sync uses the packed allowlist and preserves operator files', () => {
   let temp: string, repo: string, state: string, config: string, extension: string, skill: string;
-  const invoke = (...args: string[]) => spawnSync(process.execPath, [script, '--no-build', ...args], {
+  const invoke = (...args: string[]) => invokeWithEnv({}, ...args);
+  const invokeWithEnv = (extraEnv: NodeJS.ProcessEnv, ...args: string[]) => spawnSync(process.execPath, [script, '--no-build', ...args], {
     cwd: repo, encoding: 'utf8', timeout: 15_000,
-    env: { ...process.env, OPENCLAW_STATE_DIR: state, OPENCLAW_CONFIG_PATH: config },
+    env: { ...process.env, OPENCLAW_STATE_DIR: state, OPENCLAW_CONFIG_PATH: config, ...extraEnv },
   });
 
   beforeEach(() => {
@@ -135,4 +136,67 @@ describe('local sync uses the packed allowlist and preserves operator files', ()
     expect(fs.readFileSync(path.join(extension, entry), 'utf8')).toBe('previous');
     expect(fs.readdirSync(extension)).toEqual(['dist']);
   });
+
+  it('prints --restart in --help without touching state', () => {
+    const result = invoke('--help');
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('--restart');
+    expect(fs.existsSync(state)).toBe(false);
+  });
+
+  it('restarts OpenClaw Gateway only when --restart is passed and keeps stdout valid JSON', () => {
+    const logFile = path.join(temp, 'cli-calls.json');
+    const mockCli = path.join(temp, 'mock-openclaw.mjs');
+    write(mockCli, `
+      import fs from 'node:fs';
+      const entry = { argv: process.argv.slice(2), config: process.env.OPENCLAW_CONFIG_PATH };
+      fs.writeFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry));
+      console.log('OpenClaw Gateway restarted (non-json stdout)');
+    `);
+
+    const withoutRestart = invokeWithEnv({ OPENCLAW_CLI_PATH: mockCli });
+    expect(withoutRestart.status).toBe(0);
+    expect(withoutRestart.stderr).toBe('');
+    expect(JSON.parse(withoutRestart.stdout)).toMatchObject({
+      ok: true,
+      restarted: false,
+      nextStep: 'openclaw gateway restart',
+    });
+    expect(fs.existsSync(logFile)).toBe(false);
+
+    const withRestart = invokeWithEnv({ OPENCLAW_CLI_PATH: mockCli }, '--restart');
+    expect(withRestart.status).toBe(0);
+    expect(withRestart.stderr).toBe('');
+    expect(JSON.parse(withRestart.stdout)).toMatchObject({
+      ok: true,
+      restarted: true,
+      nextStep: null,
+    });
+    expect(JSON.parse(fs.readFileSync(logFile, 'utf8'))).toEqual({
+      argv: ['gateway', 'restart'],
+      config,
+    });
+  }, 35_000);
+
+  it('rejects relative OPENCLAW_CLI_PATH before modifying files when --restart is passed', () => {
+    const result = invokeWithEnv({ OPENCLAW_CLI_PATH: 'relative/openclaw.mjs' }, '--restart');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('OPENCLAW_CLI_PATH must be absolute.');
+    expect(fs.existsSync(state)).toBe(false);
+  });
+
+  it('keeps synced files and reports error detail when gateway restart fails', () => {
+    const mockCli = path.join(temp, 'failing-openclaw.mjs');
+    write(mockCli, `
+      console.error('gateway service unavailable');
+      process.exit(1);
+    `);
+
+    const result = invokeWithEnv({ OPENCLAW_CLI_PATH: mockCli }, '--restart');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Synced files, but failed to restart OpenClaw Gateway');
+    expect(result.stderr).toContain('gateway service unavailable');
+    expect(fs.readFileSync(path.join(extension, entry), 'utf8')).toBe('new');
+    expect(fs.existsSync(config)).toBe(true);
+  }, 25_000);
 });

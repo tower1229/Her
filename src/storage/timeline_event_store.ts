@@ -78,9 +78,20 @@ export class TimelineEventStore {
     private readonly macroThreshold = 120,
   ) {}
 
-  private async *scan(fromMs?: number, toMs?: number, maxRows = Infinity): AsyncGenerator<TimelineEventV3> {
+  private async getEpochStartMs(): Promise<number | undefined> {
+    const raw = await this.store.lookup(this.partition + 'epoch_start_iso');
+    if (typeof raw !== 'string' || !raw) return undefined;
+    const ms = parseInstantMs(raw);
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+
+  private async *scan(fromMs?: number, toMs?: number, maxRows = Infinity, respectEpoch = true): AsyncGenerator<TimelineEventV3> {
+    const epochStartMs = respectEpoch ? await this.getEpochStartMs() : undefined;
+    const effectiveFromMs = epochStartMs !== undefined
+      ? (fromMs === undefined ? epochStartMs : Math.max(fromMs, epochStartMs))
+      : fromMs;
     const prefix = this.partition + 'evt:';
-    const start = fromMs === undefined ? prefix : prefix + new Date(fromMs).toISOString();
+    const start = effectiveFromMs === undefined ? prefix : prefix + new Date(effectiveFromMs).toISOString();
     let end = toMs === undefined ? prefix + '~' : prefix + new Date(toMs + 1).toISOString();
     if (!this.store.entriesInKeyRange) throw new Error('Timeline requires entriesInKeyRange');
     while (maxRows > 0 && end > start) {
@@ -157,7 +168,7 @@ export class TimelineEventStore {
     };
   }
 
-  private async mutate<T>(plan: () => Promise<{ changes: TimelineEventV3[]; result: T }>): Promise<T> {
+  private async mutate<T>(plan: () => Promise<{ changes: TimelineEventV3[]; result: T; epochStartIso?: string }>): Promise<T> {
     if (!this.store.createOperation) throw new Error('Timeline requires atomic state operations');
     const operation = this.store.createOperation([this.store], {
       moduleName: 'timeline-operation-api.js', exportName: 'executeTimelineCommit',
@@ -166,11 +177,16 @@ export class TimelineEventStore {
     for (let attempt = 0; attempt < MAX_CONFLICT_RETRIES; attempt++) {
       const revision = await this.store.lookup(partition + 'revision') ?? 0;
       if (typeof revision !== 'number') throw new Error('Invalid timeline revision');
-      const { changes, result } = await plan();
+      const { changes, result, epochStartIso } = await plan();
       if (!changes.length) return result;
       const receipt = await operation.execute({
         type: 'commit',
-        input: { partition, revision, changes: changes.map(event => ({ key: partition + makeTimelineEventKey(event), event })) },
+        input: {
+          partition,
+          revision,
+          changes: changes.map(event => ({ key: partition + makeTimelineEventKey(event), event })),
+          ...(epochStartIso ? { epochStartIso } : {}),
+        },
       }, { writeStores: [0] });
       if (receipt.value) return result;
       // Only a confirmed revision conflict is retryable. Never replay unknown outcomes.
@@ -239,7 +255,8 @@ export class TimelineEventStore {
       const inserted = successor ? truncated(event, successor.timestamp) : event;
       const changes = [inserted];
       const result: CommitResult = { written: true, event: inserted };
-      if (!isEventActiveAt(inserted, now)) return { changes, result };
+      const epochStartIso = mode === 'rebuild' ? new Date(start).toISOString() : undefined;
+      if (!isEventActiveAt(inserted, now)) return { changes, result, epochStartIso };
 
       const window = await this.listRecentWindow(nowIso);
       if (isDerived && observedInstantId !== undefined && window.activeInstant &&
@@ -258,7 +275,7 @@ export class TimelineEventStore {
         changes.push(truncated(previous, event.timestamp));
         result.truncatedEventId ??= previous.event_id;
       }
-      return { changes, result };
+      return { changes, result, epochStartIso };
     });
   }
 }

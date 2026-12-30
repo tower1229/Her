@@ -52,6 +52,9 @@ export function measureLlmCalls(client?: LlmJsonClient) {
 }
 
 export function extractJsonObjectFromText(raw: string): string {
+  if (!raw || !raw.trim()) {
+    throw new Error('LLM completion returned empty text (transient transport failure)');
+  }
   const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const text = (fenced?.[1] ?? raw).trim();
   let depth = 0;
@@ -88,6 +91,13 @@ export function extractJsonObjectFromText(raw: string): string {
   throw new Error('LLM completion did not return a JSON object');
 }
 
+const TRANSIENT_TRANSPORT_RE = /returned empty text|econnreset|fetch failed|socket hang up|epipe|econnrefused|network/i;
+
+function isTransientTransportError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return TRANSIENT_TRANSPORT_RE.test(msg);
+}
+
 /**
  * Wraps OpenClaw `api.runtime.llm.complete`.
  * Important OpenClaw >=2026.12.21 constraint verified in POC:
@@ -112,28 +122,36 @@ export function createLlmJsonClient(llmRuntime?: LlmCompleteRuntimeLike): LlmJso
       let directError: unknown;
 
       // 1. Prefer direct provider completion with native JSON responseFormat (no model override).
-      try {
-        const remainingDirectMs = Math.max(1_000, deadline - Date.now());
-        calls++;
-        const res = await llmRuntime.complete({
-          agentId,
-          systemPrompt: req.systemPrompt,
-          messages: [{ role: 'user', content: req.userPrompt }],
-          responseFormat: { type: 'json_object' },
-          temperature: 0,
-          purpose: req.purpose,
-          ...commonExtras,
-          signal: AbortSignal.timeout(remainingDirectMs),
-        });
-        const jsonText = extractJsonObjectFromText(res.text || '');
-        return {
-          ok: true,
-          data: JSON.parse(jsonText) as T,
-          mode: 'direct',
-          rawText: res.text || '',
-        };
-      } catch (error) {
-        directError = error;
+      // Retry once on transient transport errors (empty text / ECONNRESET / fetch failed) within deadline.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const remainingDirectMs = Math.max(1_000, deadline - Date.now());
+          calls++;
+          const res = await llmRuntime.complete({
+            agentId,
+            systemPrompt: req.systemPrompt,
+            messages: [{ role: 'user', content: req.userPrompt }],
+            responseFormat: { type: 'json_object' },
+            temperature: 0,
+            purpose: req.purpose,
+            ...commonExtras,
+            signal: AbortSignal.timeout(remainingDirectMs),
+          });
+          const jsonText = extractJsonObjectFromText(res.text || '');
+          return {
+            ok: true,
+            data: JSON.parse(jsonText) as T,
+            mode: 'direct',
+            rawText: res.text || '',
+          };
+        } catch (error) {
+          directError = error;
+          if (attempt === 0 && isTransientTransportError(error) && deadline - Date.now() >= 3_000) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+            continue;
+          }
+          break;
+        }
       }
 
       const directMsg = directError instanceof Error ? directError.message : String(directError);

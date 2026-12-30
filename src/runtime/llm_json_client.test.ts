@@ -65,4 +65,23 @@ describe('createLlmJsonClient (TC-07.2)', () => {
     expect(call.reasoning).toBe('off');
     expect(call.maxTokens).toBe(600);
   });
+
+  it('retries once on transient empty text / ECONNRESET transport failure and succeeds', async () => {
+    const complete = jest.fn()
+      .mockResolvedValueOnce({ text: '' })
+      .mockResolvedValueOnce({ text: '{"has_new_event":false}' });
+    const client = createLlmJsonClient({ complete });
+
+    const res = await client.completeJson<{ has_new_event: boolean }>({
+      agentId: 'main',
+      systemPrompt: 'json only',
+      userPrompt: 'test',
+      purpose: 'bg-extract',
+      timeoutMs: 18_000,
+      useUtilityModel: true,
+      allowIsolatedFallback: false,
+    });
+    expect(res.data).toEqual({ has_new_event: false });
+    expect(complete).toHaveBeenCalledTimes(2);
+  });
 });

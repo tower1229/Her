@@ -2,7 +2,7 @@
   "id": "stella-timeline-plugin",
   "name": "Stella Timeline Plugin",
   "version": "3.0.0",
-  "description": "OpenClaw >=2026.12.21 timeline runtime with openKeyedStoreV2 storage, before_prompt_build direct injection, agent_end async extraction, Stella-Selfie visual consumption, and Zhuang-Yan v2.0 after_tool_call evolution.",
+  "description": "OpenClaw >=2026.12.21 timeline runtime with openKeyedStoreV2 storage, before_prompt_build direct injection, agent_end async extraction, SceneProvider v1 read-only scene exposure, and Zhuang-Yan v2.0 after_tool_call evolution.",
   "categories": [
     "memory"
   ],
@@ -13,8 +13,7 @@
     "conversationAccess": ["read"],
     "tools": [
       "timeline_resolve",
-      "timeline_transition",
-      "stella_selfie"
+      "timeline_transition"
     ]
   },
   "activation": {
@@ -134,42 +133,6 @@
           }
         },
         "additionalProperties": false
-      },
-      "selfie": {
-        "type": "object",
-        "additionalProperties": false,
-        "default": {
-          "enabled": false
-        },
-        "description": "Enable the bundled Stella camera for explicit requests in authorized private conversations.",
-        "properties": {
-          "enabled": {
-            "type": "boolean",
-            "default": false
-          },
-          "model": {
-            "type": "string",
-            "description": "Optional provider/model. Defaults to agents.defaults.mediaModels.image.primary."
-          },
-          "AvatarMaxRefs": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 16,
-            "default": 1
-          },
-          "AvatarBlendEnabled": {
-            "type": "boolean",
-            "default": true
-          },
-          "AvatarAllowedRoots": {
-            "type": "array",
-            "minItems": 1,
-            "items": {
-              "type": "string"
-            },
-            "description": "Absolute directories approved for reference images. Defaults to workspace assets and avatars."
-          }
-        }
       }
     },
     "additionalProperties": false

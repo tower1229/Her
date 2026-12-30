@@ -321,4 +321,40 @@ describe('CLI setup & doctor v3 — zero legacy workspace writes (TC-11.6 / TC-1
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('strips legacy config.selfie in setup and warns to migrate camera config in doctor', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'her-selfie-migrate-'));
+    try {
+      const configPath = path.join(dir, 'openclaw.json');
+      const repoRoot = path.resolve(__dirname, '../..');
+      fs.writeFileSync(configPath, JSON.stringify({
+        plugins: {
+          entries: {
+            'stella-timeline-plugin': {
+              enabled: true,
+              config: { selfie: { enabled: true, model: 'google/test' } },
+            },
+          },
+        },
+      }));
+
+      const doctorOut = JSON.parse(execFileSync(
+        process.execPath,
+        [path.join(repoRoot, 'scripts/doctor-openclaw-workspace.mjs'), '--workspace', dir, '--openclaw-config', configPath],
+        { encoding: 'utf8' },
+      ));
+      expect(doctorOut.warnings.some((w: string) => w.includes('plugins.entries.stella-selfie.config'))).toBe(true);
+
+      const setupOut = JSON.parse(execFileSync(
+        process.execPath,
+        [path.join(repoRoot, 'scripts/setup-openclaw-workspace.mjs'), '--workspace', dir, '--openclaw-config', configPath],
+        { encoding: 'utf8' },
+      ));
+      expect(setupOut.warnings.some((w: string) => w.includes('plugins.entries.stella-selfie.config'))).toBe(true);
+      const patched = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      expect(patched.plugins.entries['stella-timeline-plugin'].config.selfie).toBeUndefined();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

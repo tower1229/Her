@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import { prepareLifeWindow } from './life_window';
-import { createPhotoBinding, photoGuidance } from './selfie';
+import { createSceneProviderBridge } from './scene_provider_bridge';
 import { formatTimestampInTimeZone } from '../lib/time-utils';
 import { KeyedAsyncQueue, type AnyAgentTool, type OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
 import { isPrivateInbound } from '../engagement/contact_scope';
@@ -8,6 +8,12 @@ import { verifiedEpisode } from '../core/scene_city';
 import { readInteractionPreferences } from '../engagement/interaction_preferences';
 import { verifyHeartbeatRoute } from './heartbeat_route';
 import { buildConversationStickinessFromMessages, extractMessageText, messageRole } from '../core/conversation_context';
+import {
+  classifyPersonaToolEffect,
+  detectPersonaInterviewInMessages,
+  isExplicitPersonaCancelPrompt,
+  isPersonaInterviewActive,
+} from '../core/persona_interview_guard';
 import {
   buildDynamicTimelinePromptContext,
   buildSilentBackgroundNote,
@@ -38,7 +44,7 @@ function wrapToolPayload(payload: unknown) {
 
 function registerTools(api: OpenClawPluginApi, runtime: TimelineRuntime): void {
   const { scope } = runtime;
-  const photos = createPhotoBinding(api, runtime);
+  const bridge = createSceneProviderBridge(api, runtime);
   api.registerTool(ctx => ({
     label: timelineResolveToolSpec.name,
     name: timelineResolveToolSpec.name,
@@ -59,7 +65,7 @@ function registerTools(api: OpenClawPluginApi, runtime: TimelineRuntime): void {
     outputSchema: timelineTransitionToolSpec.outputSchema,
     async execute(_callId: string, params: unknown) {
       const result = await timelineTransition((params ?? {}) as TimelineTransitionInput, scope(ctx));
-      photos?.record(ctx, result);
+      bridge.recordTransition(ctx, result);
       return wrapToolPayload(result);
     },
   }));
@@ -147,9 +153,70 @@ function registerStatusCommand(api: OpenClawPluginApi, { scope }: TimelineRuntim
   }
 }
 
-function registerPromptContext(api: OpenClawPluginApi, { scope, config }: TimelineRuntime): void {
+const MAX_TRACKED_INTERVIEW_SESSIONS = 256;
+const INTERVIEW_SESSION_TTL_MS = 30 * 60_000;
+
+function isSessionInterviewActive(sessions: Map<string, number>, sessionKey: string, nowMs: number): boolean {
+  const updatedAt = sessions.get(sessionKey);
+  if (updatedAt === undefined) return false;
+  if (nowMs - updatedAt > INTERVIEW_SESSION_TTL_MS) {
+    sessions.delete(sessionKey);
+    return false;
+  }
+  return true;
+}
+
+function setBoundedInterviewSession(sessions: Map<string, number>, sessionKey: string, nowMs: number): void {
+  sessions.delete(sessionKey);
+  sessions.set(sessionKey, nowMs);
+  if (sessions.size > MAX_TRACKED_INTERVIEW_SESSIONS) {
+    const oldest = sessions.keys().next().value;
+    if (oldest !== undefined) sessions.delete(oldest);
+  }
+}
+
+function isPersonaPluginAllowed(api: OpenClawPluginApi): boolean {
+  const pluginsCfg = api.config?.plugins;
+  if (!pluginsCfg) return true;
+  const entry = pluginsCfg.entries?.['persona-plugin'];
+  if (entry?.enabled === false) return false;
+  if (Array.isArray(pluginsCfg.allow) && pluginsCfg.allow.length > 0 && !pluginsCfg.allow.includes('persona-plugin')) {
+    return false;
+  }
+  return true;
+}
+
+function registerPromptContext(
+  api: OpenClawPluginApi,
+  { scope, config }: TimelineRuntime,
+  activeInterviewSessions: Map<string, number>,
+): void {
   api.on('before_prompt_build', async (event, ctx) => {
     if (!config.enablePromptTimelineContext) return;
+    const messages = event.messages ?? [];
+    const prompt = event.prompt?.trim() || extractMessageText(messages.findLast(msg => messageRole(msg) === 'user'));
+    const sessionKey = ctx.sessionKey?.trim();
+    const nowMs = Date.now();
+    const transcriptSignal = detectPersonaInterviewInMessages(messages);
+    const sessionActive = sessionKey ? isSessionInterviewActive(activeInterviewSessions, sessionKey, nowMs) : false;
+    // Prompt text triggers single-turn suppression ONLY when persona-plugin is allowed,
+    // and NEVER persists into activeInterviewSessions (only real tool effects persist).
+    const active = isPersonaInterviewActive({
+      prompt,
+      messages,
+      sessionActive,
+      allowPromptTrigger: isPersonaPluginAllowed(api),
+    });
+    if (sessionKey) {
+      if (isExplicitPersonaCancelPrompt(prompt) || transcriptSignal === false) {
+        activeInterviewSessions.delete(sessionKey);
+      } else if (transcriptSignal === true) {
+        setBoundedInterviewSession(activeInterviewSessions, sessionKey, nowMs);
+      }
+    }
+    if (active) {
+      return;
+    }
     try {
       const { store, personaContext, currentTime, lookbackHours } = scope(ctx);
       const { contract } = await personaContext();
@@ -158,9 +225,7 @@ function registerPromptContext(api: OpenClawPluginApi, { scope, config }: Timeli
         !ctx.hookInvocation?.cacheOnly && ctx.trigger === 'user');
       const local = (window.activeInstant ?? window.activeMacro)?.timezone;
       const { now, timezone } = local ? formatTimestampInTimeZone(new Date(anchor.now), local) : anchor;
-      const messages = event.messages ?? [];
-      const prompt = event.prompt?.trim() || extractMessageText(messages.findLast(msg => messageRole(msg) === 'user'));
-      const guidance = buildStaticTimelineSystemGuidance() + photoGuidance(api);
+      const guidance = buildStaticTimelineSystemGuidance();
       if (!shouldInjectDetailedTimelineContext(prompt)) {
         const note = buildSilentBackgroundNote(window.activeInstant, window.activeMacro);
         return { prependSystemContext: note ? guidance + '\n' + note : guidance };
@@ -189,6 +254,7 @@ function extractionFailure(error: unknown): string {
   if (/timeout|timed out|abort/i.test(message)) return 'timeout';
   if (/401|403|unauthorized|forbidden|permission/i.test(message)) return 'access_denied';
   if (/429|rate limit/i.test(message)) return 'rate_limit';
+  if (/empty text|econnreset|fetch failed|socket|network|epipe|econnrefused/i.test(message)) return 'transport_error';
   if (/json/i.test(message)) return 'invalid_json';
   if (/llm\.complete/i.test(message)) return 'model_unavailable';
   if (/agent context|workspace/i.test(message)) return 'invalid_scope';
@@ -249,23 +315,15 @@ function registerGreetings(api: OpenClawPluginApi, { scope }: TimelineRuntime): 
     }
     const { workspaceDir, store, currentTime, personaContext, greetingDeps } = invocation;
     return prepareProactiveHeartbeatContribution(
-      {
-        workspaceDir, targetFingerprint, sessionKey: ctx.sessionKey || event.sessionKey, runId: ctx.runId,
-        channel: ctx.channel, channelId: ctx.channelId, accountId: ctx.accountId, chatId: ctx.chatId,
-      },
+      { workspaceDir, sessionKey: ctx.sessionKey, runId: ctx.runId, channel: ctx.channel, channelId: ctx.channelId,
+        accountId: ctx.accountId, chatId: ctx.chatId, targetFingerprint },
       {
         ...greetingDeps(),
-        readPreferences: () => {
-          ctx.hookInvocation?.assertActive();
-          if (ctx.memoryAudience) ctx.assertMemoryAudienceCurrent?.();
-          return readInteractionPreferences(workspaceDir);
-        },
-        onUnavailable: () => api.logger?.warn?.('Timeline greeting skipped because state or preferences could not be verified.'),
+        readPreferences: () => readInteractionPreferences(workspaceDir),
         activeTimelineEvent: async () => {
           const { now } = await currentTime();
-          const window = await store.listRecentWindow(now, 24);
-          const active = window.activeInstant ?? window.activeMacro;
-          return active && verifiedEpisode(active);
+          const win = await store.listRecentWindow(now, 72);
+          return win.activeInstant ? verifiedEpisode(win.activeInstant) : null;
         },
         personaContract: async () => {
           const { contract, trace } = await personaContext();
@@ -292,7 +350,12 @@ function registerGreetings(api: OpenClawPluginApi, { scope }: TimelineRuntime): 
   });
 }
 
-function registerToolEffects(api: OpenClawPluginApi, { scope }: TimelineRuntime, skipExtractionRuns: Set<string>): void {
+function registerToolEffects(
+  api: OpenClawPluginApi,
+  { scope }: TimelineRuntime,
+  skipExtractionRuns: Set<string>,
+  activeInterviewSessions: Map<string, number>,
+): void {
   api.on(
     'after_tool_call',
     async (event, ctx) => {
@@ -305,6 +368,15 @@ function registerToolEffects(api: OpenClawPluginApi, { scope }: TimelineRuntime,
         if (skipExtractionRuns.size > 512) {
           const oldest = skipExtractionRuns.values().next().value;
           if (oldest) skipExtractionRuns.delete(oldest);
+        }
+      }
+      const sessionKey = ctx.sessionKey?.trim();
+      if (sessionKey) {
+        const effect = classifyPersonaToolEffect(event.toolName, event.result);
+        if (effect === 'active') {
+          setBoundedInterviewSession(activeInterviewSessions, sessionKey, Date.now());
+        } else if (effect === 'inactive') {
+          activeInterviewSessions.delete(sessionKey);
         }
       }
       if (!PERSONA_TURN_TOOLS.some(name => name === event.toolName) || event.toolName === 'persona_interview_advance') return;
@@ -331,12 +403,13 @@ function registerToolEffects(api: OpenClawPluginApi, { scope }: TimelineRuntime,
 
 export function registerTimelineV3Plugin(api: OpenClawPluginApi): void {
   const runtime = createTimelineRuntime(api);
+  const activeInterviewSessions = new Map<string, number>();
   registerTools(api, runtime);
   registerMemory(api, runtime);
   registerStatusCommand(api, runtime);
-  registerPromptContext(api, runtime);
+  registerPromptContext(api, runtime, activeInterviewSessions);
   const skipExtractionRuns = new Set<string>();
   registerExtraction(api, runtime, skipExtractionRuns);
   registerGreetings(api, runtime);
-  registerToolEffects(api, runtime, skipExtractionRuns);
+  registerToolEffects(api, runtime, skipExtractionRuns, activeInterviewSessions);
 }

@@ -22,7 +22,7 @@
     "url": "https://github.com/tower1229/Her/issues"
   },
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=24.22.1 <25 || >=26.12.1"
   },
   "scripts": {
     "prebuild": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
@@ -38,7 +38,7 @@
     "setup:workspace": "node ./scripts/setup-openclaw-workspace.mjs",
     "doctor:workspace": "node ./scripts/doctor-openclaw-workspace.mjs",
     "sync:local-openclaw": "node ./scripts/sync-local-openclaw.mjs",
-    "verify": "node scripts/vendor-stella.mjs && npm run test:deps && npm run typecheck && npm run build && npm run test:unit",
+    "verify": "npm run test:deps && npm run typecheck && npm run build && npm run test:unit",
     "pack:plugin": "npm pack",
     "release": "node ./scripts/release.mjs",
     "release:clawhub": "node ./scripts/release-clawhub.mjs"

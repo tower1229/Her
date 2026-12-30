@@ -76,8 +76,22 @@ describe('event_guard, prompt_context, and conversation_context (TC-01 / TC-05 /
       conversation: stickiness,
     });
     expect(ctx).toContain('[TIMELINE_ACTIVE_SCENE]');
+    expect(ctx).toContain('season=winter');
     expect(ctx).toContain('柔和午后窗光');
     expect(ctx).toContain('conversation_stickiness: active');
+
+    // Expired event stored with status='active' renders as (completed) in recent_72h_events
+    const expired = makeEvent({ event_id: 'evt-old', timestamp: '2026-12-24T15:00:00+08:00', status: 'active' });
+    const ctxWithExpired = buildDynamicTimelinePromptContext({
+      nowIso: '2026-12-25T15:08:00+08:00',
+      timezone: 'Asia/Shanghai',
+      activeInstant: active,
+      activeMacro: null,
+      recentEvents: [expired, active],
+      conversation: stickiness,
+    });
+    expect(ctxWithExpired).toContain('[2026-12-24T15:00:00+08:00] (completed)');
+    expect(ctxWithExpired).toContain('[2026-12-25T15:00:00+08:00] (active)');
 
     const silent = buildSilentBackgroundNote(active, null);
     expect(silent).toContain('[TIMELINE_SILENT_BACKGROUND]');

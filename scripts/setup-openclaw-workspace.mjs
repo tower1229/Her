@@ -91,6 +91,9 @@ function setup(options) {
     proactiveGreetingEnabled: greeting.enabled,
     automation,
     warnings: [
+      ...(existing?.plugins?.entries?.[TIMELINE_PLUGIN_ID]?.config?.selfie !== undefined
+        ? ['Removed legacy plugins.entries.stella-timeline-plugin.config.selfie; configure camera settings under plugins.entries.stella-selfie.config instead.']
+        : []),
       ...(greeting.enabled ? ownerWarnings(updated.commands?.ownerAllowFrom) : []),
       ...(hasRetiredHeartbeat(updated) ? ['Run openclaw doctor --fix to migrate retired heartbeat settings.'] : []),
       ...(legacy.status === 'blocked' ? [legacy.reason + ' Unverified consent blocks proactive greetings.'] : []),

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { inspectHint, verifyJob } from './proactive-target.cjs';
 
-function cliCommand() {
+export function openClawCliCommand() {
   // npm installs a .cmd shim on Windows. Invoke its JS entry without a shell.
   const entry = process.env.OPENCLAW_CLI_PATH;
   if (entry) {
@@ -11,7 +11,8 @@ function cliCommand() {
     return /\.[cm]?js$/i.test(entry) ? [process.execPath, entry] : [entry];
   }
   if (process.platform === 'win32') {
-    for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    const dirs = [path.dirname(process.execPath), ...(process.env.PATH || '').split(path.delimiter)];
+    for (const dir of dirs) {
       if (!path.isAbsolute(dir)) continue;
       const module = path.join(dir, 'node_modules/openclaw/openclaw.mjs');
       if (fs.existsSync(module)) return [process.execPath, module];
@@ -21,7 +22,7 @@ function cliCommand() {
 }
 
 function request(configPath, args) {
-  const [file, ...prefix] = cliCommand();
+  const [file, ...prefix] = openClawCliCommand();
   try {
     const output = execFileSync(file, [...prefix, 'automations', ...args, '--json'], {
       encoding: 'utf8', windowsHide: true, timeout: 20_000, maxBuffer: 4 * 1024 * 1024,

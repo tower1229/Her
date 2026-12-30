@@ -177,7 +177,7 @@ async function run(mode, paths) {
   const result = json(path.join(dir, 'result.json'));
   if (result.prompts) probe('--restart');
   if (gateway && mode === 'selfie') {
-    for (const variant of ['linked', 'reversed', 'duo', 'standalone', 'journey', 'jump']) {
+    for (const variant of ['linked', 'reversed', 'duo', 'standalone', 'timelineOnly', 'journey', 'jump']) {
       await verifyPhotoGateway({ ...settings, entry: installed.entry }, device, variant);
     }
   }

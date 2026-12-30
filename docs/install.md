@@ -122,4 +122,4 @@ npm run sync:local-openclaw
 npm run sync:local-openclaw -- --extension-dir <extension-dir> --workspace <workspace-dir> --config <config-file>
 ```
 
-路径重叠、链接或无法识别的安装会中止同步。只替换有差异的清单文件，保留清单外内容。默认把被替换的文件保存在目标下的 `.timeline-backup-*`。`--no-backup` 在成功后移除本次备份。仅在确认产物与当前源码一致时使用 `--no-build`。启动 Gateway 后再按上面的步骤复查。
+路径重叠、链接或无法识别的安装会中止同步。只替换有差异的清单文件，保留清单外内容。默认把被替换的文件保存在目标下的 `.timeline-backup-*`。`--no-backup` 在成功后移除本次备份。仅在确认产物与当前源码一致时使用 `--no-build`。传入 `--restart` 会在同步完成后自动执行 `openclaw gateway restart`（CLI 不在 PATH 时可通过 `OPENCLAW_CLI_PATH` 指定绝对路径）。启动或重启 Gateway 后再按上面的步骤复查。
