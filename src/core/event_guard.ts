@@ -3,7 +3,7 @@ import { eventCity } from './scene_city';
 import { TimelineEventV3 } from '../lib/types';
 import { isActivityMode, AppearanceLogic } from '../lib/timeline_semantics';
 import { resolveAppearance } from '../lib/inherit-appearance';
-import { validateGeneratedWorldRhythm } from './world_rhythm';
+import { sceneRhythm, validateGeneratedWorldRhythm } from './world_rhythm';
 import { PersonaContractV1 } from '../persona/persona_contract';
 import { timestampMillis } from '../lib/timeline-time';
 
@@ -14,6 +14,7 @@ export interface EventGuardInput {
   parentEvent?: TimelineEventV3 | null;
   persona?: PersonaContractV1;
   appearanceLogic?: AppearanceLogic;
+  statedAppearance?: boolean;
   allowFuture?: boolean;
   previous?: TimelineEventV3;
   relocation?: boolean;
@@ -119,6 +120,8 @@ export function validateAndNormalizeEvent(input: EventGuardInput): EventGuardRes
     appearanceLogic,
     persona?.appearance,
     candidate.action,
+    { scene: candidate, stated: input.statedAppearance,
+      season: sceneRhythm({ now: candidate.timestamp, timezone: candidate.timezone }, candidate)?.season },
   );
   const normalized: TimelineEventV3 = {
     ...candidate,

@@ -3,7 +3,7 @@ import { verifiedEpisode } from './scene_city';
 import { TimelineEventV3 } from '../lib/types';
 import { PersonaContractV1 } from '../persona/persona_contract';
 import { isEventActiveAt } from '../storage/timeline_event_store';
-import { buildWorldRhythmSlot } from './world_rhythm';
+import { sceneRhythm } from './world_rhythm';
 import { buildConsumptionSceneFromEvent, buildSelfieReadyFromScene } from './consumption_view';
 import { ConversationStickinessContext } from './conversation_context';
 import { checkSceneDiversityHint } from './event_guard';
@@ -40,7 +40,8 @@ export function buildStaticTimelineSystemGuidance(): string {
     '6. 单纯讨论拍照、换镜头、改构图或为照片换装不改变真实状态；仅在用户要求真实切换场景时先通过 timeline_transition 提交变更。',
     '7. 城市只取该场景的 city_selector。常住地不代表当前地点，不用它补旅行或历史场景。城市不确定时省略城市和地标，用户指定的城市有歧义时先确认。',
     '8. 只记录你自己已接受的行动。用户自己的行踪、讨论、愿望、想象不改变你的位置。接受出行时用 timeline_transition 的 operation 记录出发，go_shopping+placeName 去商场、go_home 回家、travel+city 去外地。未到达时保持在途，抵达由时间线推进。不要把出行当迁居。',
-    '9. 到店后试穿用 try_on+item，换色也要重新提交。归还后出店用 leave_shop。试穿或拍照不等于购买，只有实际结账用 buy，价格未知就留空。',
+    '9. 到店后试穿用 try_on+item，换色也要重新提交。归还用 return_item，出店用 leave_shop。试穿或拍照不等于购买，只有实际结账用 buy，价格未知就留空。',
+    '10. 出发城市未知时先问用户，等回复确认后先记录当前地点和城市，再提交出发。行程或购物操作失败时说明原因，不用普通事件替代，不声称已经完成。',
     '[/TIMELINE_V3_GUIDANCE]',
   ].join('\n');
 }
@@ -59,7 +60,8 @@ export function buildDynamicTimelinePromptContext(input: PromptTimelineContextIn
   const { nowIso, timezone, activeInstant, persona, conversation } = input;
   const activeMacro = input.activeMacro && verifiedEpisode(input.activeMacro);
   const recentEvents = input.recentEvents.map(verifiedEpisode);
-  const slot = buildWorldRhythmSlot(nowIso, persona?.identity.home_country, persona?.identity.home_timezone);
+  const primaryActive = activeInstant || activeMacro;
+  const slot = sceneRhythm({ now: nowIso, timezone }, primaryActive ?? recentEvents.at(-1), persona?.identity);
   const lines: string[] = [
     '[TIMELINE_V3_CONTEXT]',
     'disclosure_rule: 仅在回答需要时自然带出相关细节，不要一次性罗列所有字段。',
@@ -68,25 +70,25 @@ export function buildDynamicTimelinePromptContext(input: PromptTimelineContextIn
 
   if (slot) {
     lines.push(
-      `world_rhythm: date=${slot.calendar_date} day_kind=${slot.day_kind} season=${slot.season} time_band=${slot.time_band}${slot.holiday_key ? ` holiday=${slot.holiday_key}` : ''}`,
+      `world_rhythm: date=${slot.calendar_date} day_kind=${slot.day_kind} season=${slot.season} time_band=${slot.time_band} daylight_phase=${slot.daylight_phase}${slot.holiday_key ? ` holiday=${slot.holiday_key}` : ''}`,
     );
   }
 
-  const primaryActive = activeInstant || activeMacro;
   if (primaryActive?.journey) {
     const trip = primaryActive.journey;
     lines.push('journey: ' + trip.phase + ' | departure=' + trip.depart_at + ' | estimated_arrival=' + trip.arrive_at +
       (trip.phase === 'arrived' ? ' | city=' + trip.destination : ''));
   }
-  if (activeInstant) {
-    const scene = buildConsumptionSceneFromEvent(activeInstant, { observeAtIso: nowIso });
+  if (primaryActive) {
+    const scene = buildConsumptionSceneFromEvent(primaryActive, { observeAtIso: nowIso });
     const selfieReady = buildSelfieReadyFromScene(scene);
-    lines.push('status: active_instant');
+    lines.push(activeInstant ? 'status: active_instant' : 'status: active_macro_background');
     const fields = [
-      'event_id=' + activeInstant.event_id, 'location=' + scene.location,
+      'event_id=' + primaryActive.event_id, 'location=' + scene.location,
       'activity=' + scene.activity, 'appearance=' + scene.appearance,
       'emotion=' + selfieReady.emotion, 'time_of_day=' + scene.time_of_day,
       scene.season && 'season=' + scene.season,
+      scene.daylight_phase && 'daylight_phase=' + scene.daylight_phase,
       'local_timestamp=' + scene.local_timestamp,
       scene.observed_timestamp && 'observed_timestamp=' + scene.observed_timestamp,
       'timezone=' + scene.timezone,
@@ -105,13 +107,9 @@ export function buildDynamicTimelinePromptContext(input: PromptTimelineContextIn
       scene.parent_event_progress !== undefined && 'parent_event_progress=' + scene.parent_event_progress,
     ].filter(Boolean);
     lines.push('[TIMELINE_ACTIVE_SCENE] ' + fields.join(' | ') + ' [/TIMELINE_ACTIVE_SCENE]');
-  } else if (activeMacro) {
-    lines.push('status: active_macro_background');
-    lines.push(
-      `active_macro: event_id=${activeMacro.event_id} | location=${activeMacro.location} | activity=${activeMacro.action} | duration=${activeMacro.estimated_duration_minutes}m`,
-    );
+    if (!activeInstant) lines.push('active_macro: duration=' + primaryActive.estimated_duration_minutes + 'm');
   } else {
-    lines.push('status: empty_window');
+    lines.push('status: empty_window', '尚未确认当前场景。不要把以往记录当成现在，也不要为回答、拍照或配文自行编造现场。');
   }
 
   if (recentEvents.length > 0) {

@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { resolveHome } from '../geography';
 import * as path from 'node:path';
-import { inferTimeOfDay } from '../core/consumption_view';
 import { buildWorldRhythmSlot } from '../core/world_rhythm';
+import { chooseStyle } from '../lib/inherit-appearance';
 import { computeFingerprint } from '../lib/fingerprint';
 import { formatDate, formatTimestampInTimeZone, parseTimestampParts } from '../lib/time-utils';
 import { ActivityMode } from '../lib/timeline_semantics';
@@ -198,11 +198,11 @@ export async function handlePersonaLifecycleAfterToolCall(deps: {
   const previousCity = resolveHome(contract.identity);
   const compatible = !contract.identity.home_city || previousCity?.id === city?.id;
   const environment = lifecycle.base_environment || (compatible && contract.identity.base_environment);
-  const slot = buildWorldRhythmSlot(now, city?.country_code ?? home.home_country, timezone);
-  const isNight = inferTimeOfDay(now, slot?.season) === 'night';
+  const slot = buildWorldRhythmSlot(now, city?.country_code ?? home.home_country, timezone, city?.latitude);
+  const isNight = slot?.daylight_phase === 'dark';
   const rawLocation = home.home_city && !city ? '家中' : environment || '家中';
   const location = sanitizeInitialLocationForTime(rawLocation, isNight);
-  const appearance = lifecycle.default_home_style || contract.appearance.default_home_style || '舒适日常居家服';
+  const appearance = chooseStyle(lifecycle.default_home_style || contract.appearance.default_home_style || '舒适日常居家服', slot?.season);
   const scene = chooseInitialSceneForHour(hour, contract.rhythm);
   // A retried hook may run after reload or at another local time. Reuse the
   // durable event index, including the action and revision within this scope.

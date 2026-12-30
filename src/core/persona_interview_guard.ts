@@ -2,6 +2,13 @@ import { extractMessageText, messageRole } from './conversation_context';
 
 export type PersonaInterviewEffect = 'active' | 'inactive';
 
+// A /persona command bypasses tool history. Only a scoped, active persona
+// interview publishes the opaque run ID, and it can only suppress work.
+export function isPersonaInterviewRun(runId?: string): boolean {
+  const runs = (globalThis as Record<symbol, unknown>)[Symbol.for('openclaw.ecosystem.persona-interview-runs.v1')];
+  return Boolean(runId && runs instanceof Set && runs.has(runId));
+}
+
 const EXPLICIT_INIT_PATTERNS: readonly RegExp[] = [
   /^\/persona\s+(?:init|rebuild|resume)(?:\s|$)/i,
   /^(?:初始化人格|重建人格|重新生成人格|重置人格|调用\s*persona\s*进行初始化)/i,

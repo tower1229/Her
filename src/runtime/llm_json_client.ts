@@ -22,6 +22,7 @@ export interface LlmJsonRequest {
   maxTokens?: number;
   reasoning?: 'off' | 'minimal' | 'low' | 'medium' | 'high';
   allowIsolatedFallback?: boolean;
+  retryTransient?: boolean;
 }
 
 export interface LlmJsonResponse<T = Record<string, unknown>> {
@@ -146,7 +147,7 @@ export function createLlmJsonClient(llmRuntime?: LlmCompleteRuntimeLike): LlmJso
           };
         } catch (error) {
           directError = error;
-          if (attempt === 0 && isTransientTransportError(error) && deadline - Date.now() >= 3_000) {
+          if (req.retryTransient !== false && attempt === 0 && isTransientTransportError(error) && deadline - Date.now() >= 3_000) {
             await new Promise((resolve) => setTimeout(resolve, 250));
             continue;
           }

@@ -2,6 +2,13 @@ import { buildWorldRhythmSlot, validateGeneratedWorldRhythm } from './world_rhyt
 
 describe('world_rhythm v3 (TC-03)', () => {
   it.each([
+    [31, 'winter', 'dark'], [-33, 'summer', 'daylight'],
+  ] as const)('uses verified latitude %s for the same seasonal clock reading', (latitude, season, light) => {
+    const slot = buildWorldRhythmSlot('2026-12-30T05:30:00+08:00', undefined, 'Asia/Shanghai', latitude);
+    expect(slot).toMatchObject({ season, time_of_day: 'morning', daylight_phase: light });
+  });
+
+  it.each([
     ['04:59', 'late_night', 'sleep'], ['05:00', 'early_morning', 'breakfast'],
     ['09:00', 'morning_work', 'work_or_study'], ['12:00', 'midday', 'lunch'],
     ['14:00', 'afternoon', 'exercise'], ['17:00', 'dinner_window', 'dinner'],

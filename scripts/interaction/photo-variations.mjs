@@ -31,10 +31,11 @@ export async function checkAtHome({ turn, time, scene, calls, images, failure })
   assert.equal(images(past).length, 1);
   const close = calls().at(-1).prompt;
   for (const detail of ['橘色风衣', '一部手机', '袖口']) assert.ok(close.includes(detail));
+  assert.equal(await scene(), undefined, 'A historical shot must not advance the due journey home');
+  const current = await turn('拍张现在的。', photo({ mode: 'direct' }));
   const home = await scene();
   assert.match(home.location, /客厅/);
   assert.match(home.appearance, /家居服/);
-  const current = await turn('拍张现在的。', photo({ mode: 'direct' }));
   assert.equal(images(current).length, 1);
   assert.match(calls().at(-1).prompt, /客厅[\s\S]*家居服/);
   assert.doesNotMatch(calls().at(-1).prompt, /风衣|太古里|试衣/);

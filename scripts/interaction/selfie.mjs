@@ -50,10 +50,18 @@ export async function checkSelfie(settings, host, init, advance) {
   const { photoPrompt } = load('./dist/scripts/photo-city.js');
   const { readPersonaVisualStyle } = load('./dist/scripts/persona-style.js');
   const { generateForPlugin } = load('./dist/scripts/plugin.js');
+  const { registerStellaSelfiePlugin } = load('./dist/scripts/native.js');
   const workspace = host.ctx.workspaceDir;
   const style = () => readPersonaVisualStyle(workspace);
   const { calls, api } = await imageFixture(settings, workspace);
   api.config = { agents: { defaults: { mediaModels: { image: { primary: 'google/gemini-3-pro-image' } } } } };
+  const owner = { memoryAudience: { kind: 'owner-private', agentId: 'main' }, assertMemoryAudienceCurrent() {} };
+  let camera;
+  api.runtime.channel = { media: { saveMediaBuffer: async buffer => {
+    assert.deepEqual(buffer, png);
+    return { path: host.file('synthetic-outbound.png') };
+  } } };
+  registerStellaSelfiePlugin({ ...api, registerTool: factory => { camera = factory; } }, { listAgentIds: () => ['main'] });
   const snapshot = async () => ({
     count: JSON.parse(await host.command('timeline')).recent_count,
     identity: read('IDENTITY.md'), profile: read(profile), user: read('USER.md'), memory: read('MEMORY.md'),
@@ -110,14 +118,25 @@ export async function checkSelfie(settings, host, init, advance) {
   assert.equal((await resolve()).photo.geography.city, 'US/WA/Seattle');
   for (const at of ['2026-12-27T08:30:01Z', '2026-12-27T23:29:59Z']) {
     advance(at);
-    await host.prompt('已经到京都了吗');
+    await host.prompt('已经到京都了吗', owner);
     const { photo } = await resolve();
     assert.equal(photo.geography, undefined);
     assert.doesNotMatch(JSON.stringify(photo.visual), /京都|Kyoto/);
   }
   advance('2026-12-28T00:00:00Z');
-  await host.prompt('拍一张现在的自拍');
+  const runId = 'arrival', toolCallId = 'arriving-photo';
+  const ctx = { ...host.ctx, ...owner, runId, senderIsOwner: true, messageChannel: 'webchat' };
+  const photoTool = camera(ctx);
+  await host.prompt('拍一张现在的自拍', ctx);
+  assert.equal((await host.tool('timeline_resolve', { mode: 'read_only_fast' })).result.result.consumption.scene, undefined);
+  await host.hook(TIMELINE, 'before_tool_call', { toolName: 'stella_selfie', params: {}, runId, toolCallId }, ctx);
+  const delivery = await photoTool.execute(toolCallId, {});
+  assert.equal(delivery.details.ok, true, JSON.stringify(delivery.details));
   const { photo: arrived } = await resolve();
+  assert.equal(delivery.details.eventId, arrived.eventId);
+  assert.equal(calls.length, 1);
+  const arrivalPrompt = calls[0];
+  assert.match(arrivalPrompt, /Kyoto/);
   assert.equal(arrived.geography.city, 'JP/22/Kyoto');
   assert.match(arrived.visual.localTime, /09:00:00\+09:00/);
 
@@ -150,7 +169,7 @@ export async function checkSelfie(settings, host, init, advance) {
   const generated = await plugin(request);
   assert.equal(generated.ok, true, JSON.stringify(generated.error));
   assert.deepEqual(generated.image.buffer, png);
-  assert.deepEqual(calls, [prompt + '\nCity setting: Kyoto, JP.']);
+  assert.deepEqual(calls, [arrivalPrompt, prompt + '\nCity setting: Kyoto, JP.']);
   assert.deepEqual(await snapshot(), beforePhoto);
   assert.equal(style().home_city, 'Seattle');
 
@@ -175,9 +194,9 @@ export async function checkSelfie(settings, host, init, advance) {
   const outing = await change({ appearanceChangeReason: 'formal_outing', city: 'US/NE/Hastings' });
   assert.equal(outing.photo.visual.appearance, style().default_outing_style);
   assert.equal((await plugin({ prompt: 'Portrait', geography: { source: 'timeline', city: '虚构城' } })).ok, true);
-  assert.deepEqual(calls, [prompt + '\nCity setting: Kyoto, JP.', 'Portrait']);
+  assert.deepEqual(calls, [arrivalPrompt, prompt + '\nCity setting: Kyoto, JP.', 'Portrait']);
   assert.equal(read('USER.md'), before.user);
   assert.equal(read('MEMORY.md'), before.memory);
   return { selfie: { verifiedHome: true, travel: true, macro: true, relocation: true,
-    profileRefresh: true, readOnly: true, simulatedImageCalls: calls.length } };
+    profileRefresh: true, readOnly: true, observeArrival: true, simulatedImageCalls: calls.length } };
 }

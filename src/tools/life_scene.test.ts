@@ -128,6 +128,76 @@ describe('Travel phases and read-only camera boundaries', () => {
 });
 
 describe('Shopping facts remain local to a scene', () => {
+  it('keeps the jeans when replacing a coat in a coordinated outfit', async () => {
+    const original = '浅卡其风衣与牛仔裤';
+    const { next, commit } = await inStore(original);
+    expect((await commit({ operation: 'try_on', item: orange })).appearance).toBe('橘色风衣和牛仔裤');
+    await next();
+    expect((await commit({ operation: 'leave_shop' })).appearance).toBe(original);
+  });
+
+  it('keeps an explicit sports fitting and its original outfit separate from the activity', async () => {
+    const { next, commit } = await inStore();
+    const trial = await commit({ operation: 'try_on', item: '蓝色运动外套' });
+    expect(trial.appearance).toBe('蓝色运动外套，内搭' + everyday);
+    await next();
+    expect((await commit({ operation: 'return_item' })).appearance).toBe(everyday);
+  });
+
+  it('understands a plain running or shopping action without relying on a second clothing directive', async () => {
+    const { next, commit, persona } = await household();
+    persona.appearance.default_exercise_style = '速干运动上衣和运动裤';
+    await next();
+    const run = await commit({ location: '公园', action: '在公园跑步' });
+    expect(run.appearance).toBe('保暖运动外套，内搭' + persona.appearance.default_exercise_style);
+    await next();
+    expect((await commit({ location: '商场店内', action: '逛店看衣服' })).appearance).toBe(everyday);
+  });
+
+  it('selects clothes once per activity and respects a stated exception in a heated gym', async () => {
+    const { next, commit, persona, store } = await household();
+    persona.appearance.default_exercise_style = '灰色速干上衣和运动裤';
+    await next();
+    const stretch = await commit({ location: '家中客厅', action: '沙发旁拉伸', activityMode: 'exercise' });
+    expect(stretch.appearance).toBe(home);
+    await next();
+    const gym = await commit({ location: '健身房', action: '跑步机上训练', activityMode: 'exercise' });
+    expect(gym.appearance).toBe(persona.appearance.default_exercise_style);
+    expect(await store.getEventById(gym.event_id)).toMatchObject({
+      appearance_change_reason: 'exercise', capture: { view: 'interior' },
+    });
+    await next();
+    const thin = '短袖T恤和黑色运动裤';
+    expect((await commit({ location: '健身房', action: '热身', activityMode: 'exercise', appearance: thin })).appearance).toBe(thin);
+    await next();
+    expect((await commit({ location: '健身房', action: '跑步', activityMode: 'exercise' })).appearance).toBe(thin);
+    await next();
+    expect((await commit({ location: '商场店内', action: '逛店看衣服', activityMode: 'shopping' })).appearance).toBe(everyday);
+  });
+
+  it('keeps winter layers in the timeline and replaces only the garment being tried', async () => {
+    const { next, persona, commit, shoot, store } = await household();
+    persona.appearance.default_outing_style = '白色短袖T恤和蓝色牛仔裤';
+    await next();
+    const trip = await commit({ operation: 'go_shopping', placeName: mall });
+    expect(trip.appearance).toContain('外套');
+    expect((await next(trip.journey!.arrive_at))?.appearance).toBe(persona.appearance.default_outing_style);
+    await next();
+    const dress = await commit({ operation: 'try_on', item: '蓝色连衣裙' });
+    expect(dress.appearance).toBe('蓝色连衣裙');
+    await next();
+    const pants = await commit({ operation: 'try_on', item: '黑色长裤' });
+    expect(pants.appearance).toContain('白色短袖T恤');
+    expect(pants.appearance).not.toMatch(/牛仔裤|连衣裙/);
+    await next();
+    expect((await commit({ operation: 'return_item' })).appearance).toBe(persona.appearance.default_outing_style);
+    await next();
+    const outside = await commit({ operation: 'leave_shop' });
+    expect(outside.appearance).toBe(trip.appearance);
+    expect((await shoot())?.appearance).toBe(outside.appearance);
+    expect((await store.getEventById(outside.event_id))?.purchase).toBeUndefined();
+  });
+
   it('F04–05 changes the fitting, restores clothing and disambiguates old scenes at home', async () => {
     const { next, commit, current, history, store } = await inStore();
     const first = await commit({ operation: 'try_on', item: orange });

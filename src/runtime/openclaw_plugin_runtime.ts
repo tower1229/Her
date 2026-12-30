@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 import { prepareLifeWindow } from './life_window';
-import { createSceneProviderBridge } from './scene_provider_bridge';
+import { createSceneProviderBridge, normalizeWorkspaceScope } from './scene_provider_bridge';
+import { observationIntent } from '../core/observation_intent';
 import { formatTimestampInTimeZone } from '../lib/time-utils';
 import { KeyedAsyncQueue, type AnyAgentTool, type OpenClawPluginApi } from 'openclaw/plugin-sdk/core';
 import { isPrivateInbound } from '../engagement/contact_scope';
@@ -13,6 +14,7 @@ import {
   detectPersonaInterviewInMessages,
   isExplicitPersonaCancelPrompt,
   isPersonaInterviewActive,
+  isPersonaInterviewRun,
 } from '../core/persona_interview_guard';
 import {
   buildDynamicTimelinePromptContext,
@@ -45,16 +47,23 @@ function wrapToolPayload(payload: unknown) {
 function registerTools(api: OpenClawPluginApi, runtime: TimelineRuntime): void {
   const { scope } = runtime;
   const bridge = createSceneProviderBridge(api, runtime);
-  api.registerTool(ctx => ({
-    label: timelineResolveToolSpec.name,
-    name: timelineResolveToolSpec.name,
-    description: timelineResolveToolSpec.description,
-    parameters: timelineResolveToolSpec.inputSchema as AnyAgentTool['parameters'],
-    outputSchema: timelineResolveToolSpec.outputSchema,
-    async execute(_callId: string, params: unknown) {
-      return wrapToolPayload(await timelineResolve((params ?? {}) as TimelineResolveInput, scope(ctx)));
-    },
-  }));
+  api.registerTool(ctx => {
+    runtime.turns.requester(ctx);
+    return {
+      label: timelineResolveToolSpec.name,
+      name: timelineResolveToolSpec.name,
+      description: timelineResolveToolSpec.description,
+      parameters: timelineResolveToolSpec.inputSchema as AnyAgentTool['parameters'],
+      outputSchema: timelineResolveToolSpec.outputSchema,
+      async execute(_callId: string, params: unknown) {
+        const input = (params ?? {}) as TimelineResolveInput;
+        const turn = runtime.turns.get(ctx.runId);
+        const readOnly = turn?.observed || turn?.request?.photo || turn?.readOnly || turn?.pendingOperation;
+        const query = readOnly && (!input.mode || input.mode === 'allow_generate') ? { ...input, mode: 'read_only' as const } : input;
+        return wrapToolPayload(await timelineResolve(query, scope(ctx)));
+      },
+    };
+  });
 
   api.registerTool(ctx => ({
     label: timelineTransitionToolSpec.name,
@@ -64,7 +73,13 @@ function registerTools(api: OpenClawPluginApi, runtime: TimelineRuntime): void {
     parameters: timelineTransitionToolSpec.inputSchema as AnyAgentTool['parameters'],
     outputSchema: timelineTransitionToolSpec.outputSchema,
     async execute(_callId: string, params: unknown) {
-      const result = await timelineTransition((params ?? {}) as TimelineTransitionInput, scope(ctx));
+      bridge.beginTransition(ctx);
+      const input = (params ?? {}) as TimelineTransitionInput;
+      const commitOperation = input.operation && runtime.turns.beginOperation(ctx.runId);
+      const result = await timelineTransition(input, {
+        ...scope(ctx), requireOperation: Boolean(runtime.turns.get(ctx.runId)?.pendingOperation),
+      });
+      if (result.ok) commitOperation?.();
       bridge.recordTransition(ctx, result);
       return wrapToolPayload(result);
     },
@@ -186,26 +201,34 @@ function isPersonaPluginAllowed(api: OpenClawPluginApi): boolean {
   return true;
 }
 
+function skipExtraction(runs: Set<string>, runId?: string) {
+  if (!runId) return;
+  runs.add(runId);
+  if (runs.size > 512) runs.delete(runs.values().next().value!);
+}
+
 function registerPromptContext(
   api: OpenClawPluginApi,
-  { scope, config }: TimelineRuntime,
+  { scope, config, turns, observer }: TimelineRuntime,
   activeInterviewSessions: Map<string, number>,
+  skipExtractionRuns: Set<string>,
 ): void {
   api.on('before_prompt_build', async (event, ctx) => {
-    if (!config.enablePromptTimelineContext) return;
     const messages = event.messages ?? [];
-    const prompt = event.prompt?.trim() || extractMessageText(messages.findLast(msg => messageRole(msg) === 'user'));
+    const request = event.currentUserMessage ?? event.prompt ?? '';
+    const prompt = event.currentUserMessage?.trim() ?? (event.prompt?.trim() || extractMessageText(messages.findLast(msg => messageRole(msg) === 'user')));
     const sessionKey = ctx.sessionKey?.trim();
     const nowMs = Date.now();
     const transcriptSignal = detectPersonaInterviewInMessages(messages);
     const sessionActive = sessionKey ? isSessionInterviewActive(activeInterviewSessions, sessionKey, nowMs) : false;
     // Prompt text triggers single-turn suppression ONLY when persona-plugin is allowed,
     // and NEVER persists into activeInterviewSessions (only real tool effects persist).
-    const active = isPersonaInterviewActive({
+    const personaEnabled = isPersonaPluginAllowed(api);
+    const active = (personaEnabled && isPersonaInterviewRun(ctx.runId)) || isPersonaInterviewActive({
       prompt,
       messages,
       sessionActive,
-      allowPromptTrigger: isPersonaPluginAllowed(api),
+      allowPromptTrigger: personaEnabled,
     });
     if (sessionKey) {
       if (isExplicitPersonaCancelPrompt(prompt) || transcriptSignal === false) {
@@ -215,18 +238,42 @@ function registerPromptContext(
       }
     }
     if (active) {
+      turns.suspend(ctx.runId);
+      skipExtraction(skipExtractionRuns, ctx.runId);
       return;
     }
     try {
-      const { store, personaContext, currentTime, lookbackHours } = scope(ctx);
-      const { contract } = await personaContext();
-      const anchor = await currentTime();
-      const window = await prepareLifeWindow(store, anchor, contract, lookbackHours,
-        !ctx.hookInvocation?.cacheOnly && ctx.trigger === 'user');
+      const deps = scope(ctx);
+      const intent = observationIntent(request);
+      const workspace = normalizeWorkspaceScope(deps.workspaceDir);
+      const bound = workspace === normalizeWorkspaceScope(resolveWorkspaceDir(api, { agentId: deps.agentId }));
+      if (!bound) turns.end(ctx.runId);
+      const turn = bound ? turns.authorize(ctx, workspace, intent.photoNow, event.currentUserMessageId) : undefined;
+      if (turn) turn.readOnly = intent.readOnly || intent.picture;
+      const requestBinding = turn?.request;
+      if (intent.current || intent.picture || intent.readOnly) skipExtraction(skipExtractionRuns, ctx.runId);
+      if (!config.enablePromptTimelineContext) return;
+      const assertActive = () => {
+        ctx.hookInvocation?.assertActive();
+        ctx.assertMemoryAudienceCurrent?.();
+        if (turn && (turns.get(ctx.runId)?.request !== requestBinding || turn.owner === false)) {
+          throw new Error('Stale observation turn');
+        }
+      };
+      const observe = turn && intent.current && !turn.observed && !turn.pendingOperation;
+      if (observe) turn.observed = {};
+      const current = observe ? await observer.observe(deps, { assertActive, signal: ctx.hookInvocation?.signal }) : undefined;
+      const { contract } = current ?? await deps.personaContext();
+      const anchor = current?.anchor ?? await deps.currentTime();
+      const window = current?.window ?? await prepareLifeWindow(deps.store, anchor, contract, deps.lookbackHours,
+        Boolean(turn && !intent.picture && !intent.readOnly && !turn.observed), assertActive);
+      if (current && turn) {
+        turn.observed = { at: anchor.now, eventId: (window.activeInstant ?? window.activeMacro)?.event_id };
+      }
       const local = (window.activeInstant ?? window.activeMacro)?.timezone;
       const { now, timezone } = local ? formatTimestampInTimeZone(new Date(anchor.now), local) : anchor;
       const guidance = buildStaticTimelineSystemGuidance();
-      if (!shouldInjectDetailedTimelineContext(prompt)) {
+      if (!intent.current && !shouldInjectDetailedTimelineContext(prompt)) {
         const note = buildSilentBackgroundNote(window.activeInstant, window.activeMacro);
         return { prependSystemContext: note ? guidance + '\n' + note : guidance };
       }
@@ -243,7 +290,7 @@ function registerPromptContext(
       };
     } catch {
       api.logger?.warn?.('Timeline prompt context unavailable.');
-      return { prependSystemContext: 'Timeline unavailable. If this turn depends on it, report the failure instead of claiming a new scene or arrival.' };
+      return { prependSystemContext: 'Timeline unavailable. If this turn depends on it, acknowledge uncertainty briefly in character. Do not mention internal tools or timelines, invent details, or claim a new scene or arrival.' };
     }
   }, { priority: 0 });
 }
@@ -363,13 +410,7 @@ function registerToolEffects(
       // Keep only bounded run IDs, never a session-wide suspension.
       if (!SKIP_EXTRACTION_TOOLS.includes(event.toolName)) return;
       const runId = event.runId || ctx.runId;
-      if (runId) {
-        skipExtractionRuns.add(runId);
-        if (skipExtractionRuns.size > 512) {
-          const oldest = skipExtractionRuns.values().next().value;
-          if (oldest) skipExtractionRuns.delete(oldest);
-        }
-      }
+      skipExtraction(skipExtractionRuns, runId);
       const sessionKey = ctx.sessionKey?.trim();
       if (sessionKey) {
         const effect = classifyPersonaToolEffect(event.toolName, event.result);
@@ -407,8 +448,8 @@ export function registerTimelineV3Plugin(api: OpenClawPluginApi): void {
   registerTools(api, runtime);
   registerMemory(api, runtime);
   registerStatusCommand(api, runtime);
-  registerPromptContext(api, runtime, activeInterviewSessions);
   const skipExtractionRuns = new Set<string>();
+  registerPromptContext(api, runtime, activeInterviewSessions, skipExtractionRuns);
   registerExtraction(api, runtime, skipExtractionRuns);
   registerGreetings(api, runtime);
   registerToolEffects(api, runtime, skipExtractionRuns, activeInterviewSessions);

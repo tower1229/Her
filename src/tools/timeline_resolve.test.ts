@@ -34,6 +34,24 @@ function seedEvent(overrides: Partial<TimelineEventV3> = {}): TimelineEventV3 {
 }
 
 describe('timelineResolve v3 (TC-02 / TC-04 / TC-05 / TC-09 / TC-12.2)', () => {
+  it('does not promote an expired match or a duplicate into a current fact', async () => {
+    const store = new TimelineEventStore(createInMemoryKeyedStoreV2<TimelineEventV3>());
+    const old = seedEvent({ estimated_duration_minutes: 30 });
+    await store.putEvent(old);
+    for (const data of [
+      { action: 'reuse_existing_fact', selected_event_id: old.event_id },
+      { action: 'reuse_existing_fact', selected_event_id: old.event_id, request_type: 'past_point' },
+      { action: 'generate_new_fact', generated_event: { ...old, timestamp: undefined } },
+    ]) {
+      const res = await timelineResolve({ query: '现在' }, {
+        store, llmClient: { completeJson: jest.fn().mockResolvedValue({ data }) },
+        currentTime: async () => ({ now: '2026-12-25T14:45:00+08:00', timezone: 'Asia/Shanghai' }),
+        personaContext: async () => ({ contract: emptyPersonaContract(), should_constrain_generation: false }),
+      });
+      expect(res.result?.consumption.scene?.event_id).not.toBe(old.event_id);
+    }
+  });
+
   it('bounds historical scoring, keeps newer ties, and excludes future and unscoped rows', async () => {
     const backend = createInMemoryKeyedStoreV2<TimelineEventV3>();
     const store = new TimelineEventStore(backend, 'owner:');

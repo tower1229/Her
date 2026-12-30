@@ -45,19 +45,21 @@ export function verifiedPlace(name: string, city?: City) {
 
 export function captureAt(location: string): CaptureConditions {
   if (/试衣镜前|全身镜前|穿衣镜前|镜子前|in front of (?:a |the )?mirror/i.test(location)) return fittingRoom;
-  if (/街边|户外|室外|步行区|公园|outdoors?|street/i.test(location)) return street;
-  if (/家中|客厅|书房|室内|卧室|试衣间|店内|indoors?|bedroom|living room/i.test(location)) return interior;
+  if (/街边|户外|室外|步行区|公园|海边|操场|outdoors?|street|\bpark\b|beach/i.test(location)) return street;
+  if (/家中|家里|客厅|书房|室内|卧室|试衣间|店内|健身房|瑜伽室|球馆|工作室|画室|阁楼|工作区|室内球场|健身中心|厨房|书店|咖啡馆|办公室|indoors?|bedroom|living room|at home|\bgym\b|studio/i.test(location)) return interior;
   return { mirror: 'unknown', view: 'unknown' };
 }
 
 function outfit(persona: PersonaContractV1, previous: TimelineEventV3, home = false) {
   const usual = home ? persona.appearance.default_home_style : persona.appearance.default_outing_style;
-  return usual || previous.fitting?.original || previous.appearance;
+  if (usual) return usual;
+  if (home) return '舒适棉质家居服';
+  return previous.fitting?.original || previous.appearance;
 }
 
 function tripRequest(input: LifeRequest, previous: TimelineEventV3, now: number, persona: PersonaContractV1): Journey | string {
   const origin = eventCity(previous);
-  if (!origin) return 'Confirm the current city before travelling.';
+  if (!origin) return 'Confirm the current city before travelling. Ask the user and wait. Do not infer it from the home address. After confirmation, record the current location and city before retrying departure.';
   const purpose = input.operation === 'travel' ? 'travel' : input.operation === 'go_home' ? 'home' : 'shopping';
   const destination = purpose === 'home' ? resolveHome(persona.identity)
     : input.city ? resolveCity({ city: input.city }) : purpose === 'shopping' ? origin : undefined;
@@ -125,6 +127,21 @@ export function dueScene(previous: TimelineEventV3, now: number, persona: Person
   return phase === trip.phase ? undefined : journeyScene({ ...trip, phase }, previous, now, persona);
 }
 
+function wearingForFitting(item: string, original: string): string {
+  const outer = /风衣|外套|夹克|大衣|羽绒服|棉服|\b(?:coat|jacket|parka)\b/i;
+  const dress = /连衣裙|连身裙|套装|\b(?:dress|suit)\b/i;
+  const bottom = /裤|裙|\b(?:pants|skirt|jeans|shorts)\b/i;
+  const pieces = original.split(/[，,、和与配+]|(?:\s+and\s+)/i).map(s => s.trim().replace(/^内搭/, '')).filter(Boolean);
+  const layers = pieces.filter(piece => !outer.test(piece));
+  if (outer.test(item)) {
+    if (!layers[0]) return item;
+    return item + (bottom.test(layers[0]) ? '和' : '，内搭') + layers.join('和');
+  }
+  if (dress.test(item)) return item;
+  const rest = layers.filter(piece => !dress.test(piece) && bottom.test(piece) !== bottom.test(item));
+  return [item, ...rest].join('和');
+}
+
 function shopping(input: LifeRequest, previous: TimelineEventV3): LifeScene | string {
   const city = eventCity(previous);
   if (!city || previous.activity_mode !== 'shopping' || previous.capture?.view === 'outdoor') return 'Reach a store first.';
@@ -140,10 +157,7 @@ function shopping(input: LifeRequest, previous: TimelineEventV3): LifeScene | st
       facts.capture = fittingRoom;
       draft.location = '女装店的全身镜前';
       draft.action = '试穿' + item;
-      // An explicitly described inner layer stays on while the outer garment changes.
-      const under = /风衣|外套|夹克|大衣|羽绒服/.test(item)
-        ? original.replace(/^[^，。]*?(?:风衣|外套|夹克|大衣|羽绒服)[，, ]*内搭/, '') : original;
-      draft.appearance = item + '，内搭' + under;
+      draft.appearance = wearingForFitting(item, original);
       draft.location_props = ['衣架', '试衣凳'];
       break;
     }

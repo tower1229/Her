@@ -2,6 +2,7 @@ import { isStringList, prepareTimelineEvent, type SceneDraft, type TimelineAncho
 import { resolveCity, type City } from '../geography';
 import { latestScene, lifeScene, OPERATIONS, type LifeRequest } from '../core/life_scene';
 import { verifiedEpisode } from '../core/scene_city';
+import { sceneRhythm } from '../core/world_rhythm';
 import { buildTraceV3, makeTraceId, type TimelineTraceV3 } from '../core/trace';
 import { ACTIVITY_MODES, type ActivityMode } from '../lib/timeline_semantics';
 import { timestampMillis } from '../lib/timeline-time';
@@ -38,6 +39,7 @@ export interface TimelineTransitionInput extends LifeRequest {
 }
 
 export interface TimelineTransitionDependencies {
+  requireOperation?: boolean;
   store: TimelineEventStore;
   currentTime: () => Promise<TimelineAnchor>;
   personaContext: (allowLegacyLlm?: boolean) => Promise<{ contract: PersonaContractV1; should_constrain_generation: boolean }>;
@@ -81,9 +83,11 @@ interface TransitionPlan extends SceneDraft {
   persona_patch?: PersonaPatchV1;
 }
 
+const CITY_INPUT = 'Use the exact city name or CC/city first. Use CC/area/city for namesakes only with a known catalog area. Never guess area codes. Keep location city-free.';
 const TRANSITION_SYSTEM_PROMPT = [
   'You are the Timeline v3 state transition planner.',
-  'Keep location an immediate setting. Put the real city only in city (use CC/area/city if ambiguous). Never infer travel destinations from the home address.',
+  CITY_INPUT,
+  'Keep location an immediate setting. Never infer travel destinations from the home address.',
   'Given user directive, current anchor time, persona, and currently active events, plan a single state transition.',
   'Choose interruption_handling:',
   '- "interrupt": stop current active event and switch to the new activity/location.',
@@ -131,6 +135,7 @@ async function planDirective(
     systemPrompt: TRANSITION_SYSTEM_PROMPT,
     userPrompt: JSON.stringify({
       directive, anchor, persona,
+      world_rhythm: sceneRhythm(anchor, latestScene(window), persona?.identity),
       active_instant: window.activeInstant && verifiedEpisode(window.activeInstant),
       active_macro: window.activeMacro && verifiedEpisode(window.activeMacro),
     }),
@@ -225,6 +230,9 @@ export async function timelineTransition(
   const reject = (message: string, outcome: 'rejected' | 'error' = 'error') =>
     transitionResult(outcome, message, llm?.callCount ?? 0, deps.traceLogPath);
 
+  if (deps.requireOperation && !input?.operation) {
+    return reject('Do not replace a failed trip or shopping operation with a generic event. Correct the operation or ask the user for the missing information.', 'rejected');
+  }
   if (input?.operation && !OPERATIONS.includes(input.operation)) return reject('Invalid operation');
   if (input?.operation && input.personaPatch) return reject('Travel and shopping do not change the permanent profile');
   const structured = !!input?.operation || input?.location !== undefined || input?.action !== undefined;
@@ -268,9 +276,10 @@ export async function timelineTransition(
       draft: {
         ...plan, city: destination.city?.selector,
         appearance_transition: change ? 'change_required' : undefined,
-        appearance_change_reason: plan.appearance_change_reason ?? 'explicit_transition',
+        appearance_change_reason: plan.appearance_change_reason,
       },
       source: 'explicit_transition', anchor, persona, store: deps.store, parent, window, facts: life?.facts,
+      statedAppearance: Boolean(input.appearance && !life),
       relocation: (input.personaPatch ?? plan.persona_patch)?.type === 'relocation',
       ...(parent ? { phase: 'micro_task', progress: microTaskProgress(anchor.now, parent) } : {}),
     });
@@ -298,7 +307,7 @@ export async function timelineTransition(
 export const timelineTransitionToolSpec = {
   name: 'timeline_transition',
   description:
-    'Change your own physical state only after accepting a request. Prefer operation for shopping/travel. Departure starts a journey, never instant arrival. For other changes supply location + action, or a directive. Wait for a committed transition before requesting a photo.',
+    'Change your own physical state only after accepting a request. Use operation for shopping and travel. If it fails, correct the operation or ask for clarification. Departure starts a journey, never instant arrival. For other changes supply location + action, or a directive. Wait for a committed transition before requesting a photo.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -309,7 +318,7 @@ export const timelineTransitionToolSpec = {
       priceYuan: { type: 'number', minimum: 0, description: 'Only a known payment amount, never estimate.' },
       directive: { type: 'string', description: 'Optional natural-language directive when structured fields are not provided.' },
       location: { type: 'string', description: 'New concrete location.' },
-      city: { type: 'string', description: 'Verified real city. Use CC/area/city to disambiguate. Keep location city-free.' },
+      city: { type: 'string', description: CITY_INPUT },
       action: { type: 'string', description: 'New concrete ongoing activity.' },
       activityMode: {
         type: 'string',
@@ -330,7 +339,7 @@ export const timelineTransitionToolSpec = {
         required: ['type'],
         properties: {
           type: { type: 'string', enum: ALLOWED_PERSONA_PATCH_TYPES },
-          city: { type: 'string' }, country: { type: 'string' }, timezone: { type: 'string' },
+          city: { type: 'string', description: CITY_INPUT }, country: { type: 'string' }, timezone: { type: 'string' },
           occupation_style: { type: 'string' }, base_environment: { type: 'string' },
           default_home_style: { type: 'string' }, default_outing_style: { type: 'string' },
           default_exercise_style: { type: 'string' }, aesthetic_bias: { type: 'string' },

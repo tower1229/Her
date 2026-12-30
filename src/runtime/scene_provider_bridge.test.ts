@@ -12,6 +12,9 @@ import {
   type SceneProviderV1,
 } from './scene_provider_bridge';
 import type { TimelineRuntime } from './timeline_scope';
+import { ObservationTurns } from './observation_turn';
+import { CurrentSceneObserver } from './current_scene';
+import { findSceneProvider } from './scene_provider_protocol';
 
 function findLatestProvider(workspaceDir: string, agentId: string): SceneProviderV1 | undefined {
   const holder = globalThis as Record<PropertyKey, unknown>;
@@ -27,7 +30,7 @@ function findLatestProvider(workspaceDir: string, agentId: string): SceneProvide
   return undefined;
 }
 
-describe('SceneProvider v1 bridge', () => {
+describe('SceneProvider bridge', () => {
   let ws: string;
   let otherWs: string;
   let store: TimelineEventStore;
@@ -72,6 +75,8 @@ describe('SceneProvider v1 bridge', () => {
     } as unknown as OpenClawPluginApi;
 
     runtime = {
+      turns: new ObservationTurns(),
+      observer: new CurrentSceneObserver(),
       config: { enablePromptTimelineContext: true, enableAsyncExtraction: true },
       scope: (ctx: { agentId?: string; workspaceDir?: string } | undefined) => ({
         agentId: (ctx?.agentId as string) || 'main',
@@ -131,6 +136,88 @@ describe('SceneProvider v1 bridge', () => {
   afterEach(() => {
     fs.rmSync(ws, { recursive: true, force: true });
     fs.rmSync(otherWs, { recursive: true, force: true });
+  });
+
+  it('v2 shares the v1 ticket and never falls through to generation for unauthorized input', async () => {
+    const bridge = createSceneProviderBridge(api, runtime, () => nowMs);
+    const base = { runId: 'one', agentId: 'main', sessionKey: 'agent:main:main', workspaceDir: ws };
+    const ctx = { ...base, trigger: 'user', memoryAudience: { kind: 'owner-private', agentId: 'main' },
+      assertMemoryAudienceCurrent: () => {} } as Parameters<ObservationTurns['authorize']>[0];
+    const issue = (toolCallId: string, params = {}) => {
+      hooks.get('before_tool_call')!({ ...base, toolName: 'stella_selfie', toolCallId, params }, ctx);
+      return { ...base, toolCallId };
+    };
+    const observer = jest.spyOn(runtime.observer, 'observe');
+    try {
+      const current = findSceneProvider(ws, 'main')!;
+      if (current.version !== 2) throw new Error('Expected v2 provider');
+      const legacy = findLatestProvider(ws, 'main')!;
+      const ticket = issue('readonly');
+      expect((await current.observeCurrent(ticket)).ok).toBe(true);
+      const fast = { query: '现在', mode: 'read_only_fast' as const };
+      expect((await legacy.readScene({ ...ticket, lookup: fast })).ok).toBe(false);
+      for (const lookup of [undefined, {}, { query: '现在' }, { query: '现在', mode: 'allow_generate' }]) {
+        expect(await legacy.readScene({ ...issue('forged'), lookup } as never)).toMatchObject({ code: 'SCENE_UNAUTHORIZED' });
+      }
+      runtime.turns.authorize(ctx, normalizeWorkspaceScope(ws), true, 'a');
+      const aborted = new AbortController();
+      aborted.abort();
+      const changed = issue('changed');
+      runtime.turns.authorize(ctx, normalizeWorkspaceScope(ws), true, 'b');
+      const expired = issue('ttl');
+      nowMs += 31_000;
+      for (const request of [changed, expired, { ...issue('scope'), workspaceDir: otherWs },
+        { ...issue('session'), sessionKey: 'agent:main:direct:other' }, { ...issue('run'), runId: undefined },
+        { ...issue('tamper'), appearance: '西装' }, { ...issue('abort'), signal: aborted.signal },
+        issue('past', { intent: 'history' }), issue('fantasy', { intent: 'creative' })]) {
+        expect((await current.observeCurrent(request)).ok).toBe(false);
+      }
+      for (const params of [{ mode: 'mirror' }, { composition: 'closer' }]) {
+        expect((await current.observeCurrent(issue('read', params))).ok).toBe(true);
+      }
+      expect(observer).not.toHaveBeenCalled();
+      const first = issue('new');
+      const photo = await current.observeCurrent(first);
+      expect(photo).toMatchObject({ ok: true, resolved: { result: { consumption: {
+        scene: { event_id: 'evt-current', daylight_phase: 'dark' },
+      } } } });
+      expect(JSON.stringify(photo)).not.toMatch(/internal_monologue|persona|episodes|confidence|social_context|fingerprint/);
+      expect((await current.observeCurrent(first)).ok).toBe(false);
+      expect(observer).toHaveBeenCalledTimes(1);
+      bridge.beginTransition(base);
+      expect(await current.observeCurrent(issue('changing'))).toMatchObject({ code: 'TRANSITION_FAILED' });
+      bridge.recordTransition(base, { ok: false, trace_id: 'test', notes: [], llm_calls: 0 });
+      expect(await current.observeCurrent(issue('failed'))).toMatchObject({ code: 'TRANSITION_FAILED' });
+      expect(observer).toHaveBeenCalledTimes(1);
+      expect((await store.queryEvents())).toHaveLength(1);
+    } finally {
+      bridge.dispose();
+    }
+    expect(findSceneProvider(ws, 'main')).toBeUndefined();
+  });
+
+  it('does not retry a failed proposal with another camera call until a new user admission', async () => {
+    const bridge = createSceneProviderBridge(api, runtime, () => nowMs);
+    try {
+      const provider = findSceneProvider(ws, 'main')!;
+      if (provider.version !== 2) throw new Error('Expected v2 provider');
+      const base = { runId: 'retry', agentId: 'main', sessionKey: 'agent:main:main', workspaceDir: ws };
+      const ctx = { ...base, trigger: 'user', memoryAudience: { kind: 'owner-private', agentId: 'main' },
+        assertMemoryAudienceCurrent: () => {} } as Parameters<ObservationTurns['authorize']>[0];
+      const take = (toolCallId: string, messageId: string) => {
+        runtime.turns.authorize(ctx, normalizeWorkspaceScope(ws), true, messageId);
+        hooks.get('before_tool_call')!({ ...base, toolName: 'stella_selfie', toolCallId, params: {} }, ctx);
+        return provider.observeCurrent({ ...base, toolCallId });
+      };
+      const observer = jest.spyOn(runtime.observer, 'observe').mockRejectedValueOnce(new Error('timeout'));
+      expect(await take('first', 'a')).toMatchObject({ code: 'SCENE_UNAVAILABLE' });
+      expect(await take('retry', 'a')).toMatchObject({ code: 'SCENE_MISSING' });
+      expect(observer).toHaveBeenCalledTimes(1);
+      expect((await take('new', 'b')).ok).toBe(true);
+      expect(observer).toHaveBeenCalledTimes(2);
+    } finally {
+      bridge.dispose();
+    }
   });
 
   it('matches only the bound workspace and enforces single-use before_tool_call tickets', async () => {

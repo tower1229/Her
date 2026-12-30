@@ -10,6 +10,8 @@ import type { LoadedPersonaContract } from '../persona/persona_contract';
 import { timelinePartitionId, type KeyedStoreV2Like } from '../storage/keyed_store_adapter';
 import { TIMELINE_EVENTS_NAMESPACE, TimelineEventStore } from '../storage/timeline_event_store';
 import { createLlmJsonClient } from './llm_json_client';
+import { CurrentSceneObserver } from './current_scene';
+import { ObservationTurns } from './observation_turn';
 
 export interface TimelineV3RuntimeConfig {
   enableTrace: boolean;
@@ -125,7 +127,7 @@ export function createTimelineRuntime(api: OpenClawPluginApi) {
       macroThresholdMinutes: config.promptTimelineMacroThresholdMinutes,
     };
   }
-  return { scope, config };
+  return { scope, config, observer: new CurrentSceneObserver(), turns: new ObservationTurns() };
 }
 
 export type TimelineRuntime = ReturnType<typeof createTimelineRuntime>;

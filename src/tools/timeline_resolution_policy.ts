@@ -4,12 +4,6 @@ import type { TimelineEventV3 } from '../lib/types';
 import { timestampMillis } from '../lib/timeline-time';
 import { isEventActiveAt, searchableText, type TimelineEventStore } from '../storage/timeline_event_store';
 
-const CURRENT_STATE_QUERY_RE = /^(现在|此刻|目前|now|right now|你在干嘛|你现在在干嘛|你现在在做什么|你在做什么|你现在在哪|你在哪|在忙吗|什么状态)[？?！!。.\s]*$/i;
-
-export function isCurrentStateQuery(query: string): boolean {
-  return CURRENT_STATE_QUERY_RE.test(query.trim());
-}
-
 const QUERY_STOPWORDS = new Set([
   '你', '我', '他', '她', '的', '了', '吗', '呢', '吧', '呀', '啊', '在', '是', '有',
   '什么', '怎么', '哪', '哪里', '时候', '那次', '上次', '最近', '上个月', '去年',

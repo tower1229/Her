@@ -1,8 +1,8 @@
-# 庄颜与 Her 联合验收
+# 庄颜、Her 与 Stella 联合验收
 
 [文档首页](README.md) · [单仓测试](testing-guide.md) · [公开协议](protocols/interaction-preferences/v1/README.md) · [实装复验摘要](#最近一次实装复验)
 
-两款插件都能独立运行。联调只交换已经审查的 npm 包和合成数据，不依赖对方源码。以下程序检查不创建或启用真实任务，不向联系人发送消息。真实模型推理单独安排。
+三个插件都能独立运行。联调只交换已经审查的 npm 包和合成数据，不依赖对方源码。以下程序检查不创建或启用真实任务，不向联系人发送消息。真实模型推理单独安排。
 
 ## 第一步　准备测试材料
 
@@ -23,16 +23,30 @@ node scripts/interaction/run.mjs --persona /artifacts/new/persona-skill-2.0.0.tg
 | 只传 `--persona`、`--timeline`、`--fixture` | 临时目录离线安装、单装与双装、两种加载顺序、实际注册的钩子和工具、模拟回执 |
 | `--gateway` | 额外启动隔离 Gateway、回环模型和临时配对客户端。对庄颜单装与两种双装顺序检查真实对话请求 |
 | `--selfie <file.tgz>` | 在独立工作区加载同版城市表和 Stella-Selfie 原生插件包，检查建档、旅行、换装、迁居、连拍及原生图片参数 |
+| `--observation-only` | 配合 `--gateway --selfie <file.tgz>`，只复验两种加载顺序的当下观察与取景 |
+| `--photo-only` | 同样需要网关和相机包，运行全部相机会话组。两个范围选项不能同时使用 |
 | `--old-persona <file> --old-timeline <file>` | 两个参数同时传，演练新旧混装与分别移除另一方，核对用户数据保留 |
 | `--samples <new-file.json>` | 导出 132 条合成输入到尚不存在的文件。默认不保存。此选项不执行模型推理 |
 
-每组使用独立状态和工作区。网关组在隔离目录运行 `openclaw plugins install <本地包> --accept-capabilities --force`。程序报告请求与实际注册顺序、网关是否运行、各组结果及回退状态。末尾应看到 `equalContributions: true`、`samples: 132`。失败退出码非零，子进程退出后清理临时目录。
+每组使用独立状态和工作区。网关组在隔离目录运行 `openclaw plugins install <本地包> --accept-capabilities --force`。程序报告请求与实际注册顺序、网关是否运行、各组结果及回退状态。全量运行末尾应看到 `equalContributions: true`、`samples: 132`。选择相机子集时以对应的 `passed` 记录为准。失败退出码非零，子进程退出后清理临时目录。
 
 ### 三件套联合验收
 
 在 Stella-Selfie 仓库执行 `npm run build` 和 `npm pack --offline --ignore-scripts`，将 tarball 的绝对路径作为 `--selfie` 参数加到上面的 Her 命令。三份候选包用各自的构建结果。合成数据覆盖跳过、一道和两道相处题。完整的旧数据用于检查读取兼容性。
 
+以下命令在本机离线安装三个可信候选包，启动隔离网关并使用模拟文本和图片服务。探针结束时清理临时安装目录。
+
+```sh
+node scripts/interaction/run.mjs --persona /artifacts/new/persona-skill-2.0.0.tgz --timeline /artifacts/new/stella-timeline-plugin-3.0.0.tgz --selfie /artifacts/new/stella-selfie-3.0.0.tgz --fixture /artifacts/fixture.json --gateway
+```
+
+当下观察探针（`scripts/interaction/observe-gateway.mjs`）在两种加载顺序下先用空时间线请求自拍，再追问和连拍。过期后先问再拍，同轮问拍再检查只生成一次日常候选。比较事件 ID、图片请求和时间线，核对缺头像、镜面未知、历史空结果、创作、图片失败、健身房入夜和上一张回看。回看过期照片不能推进回家行程或恢复旧事件。
+
 同时加 `--gateway` 才会启用完整的会话检查。程序分别验证联动、反序加载、独立相机、逐步旅行与隔天直接取景。回环聊天和图片提供方记录参数。核对上海出发和到店、试穿和归还、同一轮回图、刷新后原图标识、镜子不足、历史歧义、生成失败及零脚本调用。西雅图至京都使用只限子进程的测试时钟。合成图片只验证交付，真实模型效果另测。
+
+**命令访谈。** 用新版庄颜和 Her 在清醒时段、没有活动现场时发送 `/persona init`，在同一会话追问当下和索图。确认没有新增现场、观察模型请求或图片请求。取消访谈后再问，正常补全当下。两个加载顺序都要验证。庄颜核实工作区与会话后，用进程内的 `openclaw.ecosystem.persona-interview-runs.v1` 标记当轮运行 ID，在本轮结束时清除。Her 不读取访谈存储。
+
+两边的 `before_prompt_build` 钩子都要能执行。观察探针使用全新宿主状态，未继承安装器的授权记录，因此在隔离配置中明确设置两边的 `hooks.allowConversationAccess` 和 `hooks.allowPromptModification`。如果宿主禁止庄颜接收对话，命令仍可能显示问卷，但无法据此确认后续轮次已隔离。普通私聊的默认安装测试仍单独验证安装器生成的权限。
 
 ## 第三步　分别核对行为
 

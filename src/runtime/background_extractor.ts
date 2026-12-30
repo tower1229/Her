@@ -130,6 +130,7 @@ export async function runBackgroundExtraction(
   if (/^(?:我(?:正在|在|刚到|去)|假如|假设|要不要|周末要不要|想象|如果).*(?:逛|出发|商场|购物|旅行|去|店|街|公园)/.test(userText.trim())) {
     return { extracted: false, written: false, reason: 'user_or_hypothetical' };
   }
+  const revision = await deps.store.readRevision();
   const { now, timezone } = await deps.currentTime();
   const recentWindow = await deps.store.listRecentWindow(now, deps.lookbackHours ?? 72);
   const effectiveTimeoutMs = Math.min(deps.llmTimeoutMs ?? BACKGROUND_EXTRACTION_MAX_TIMEOUT_MS, BACKGROUND_EXTRACTION_MAX_TIMEOUT_MS);
@@ -181,7 +182,7 @@ export async function runBackgroundExtraction(
   }
 
   const written = await deps.store.commitScene(
-    guard.event, 'implicit', now, 120, recentWindow.activeInstant?.event_id ?? null,
+    guard.event, 'implicit', now, 120, recentWindow.activeInstant?.event_id ?? null, { revision },
   );
   return {
     extracted: true,

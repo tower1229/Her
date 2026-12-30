@@ -25,6 +25,16 @@ function dependencies(data: unknown = {}) {
 }
 
 describe('Timeline input and model boundaries', () => {
+  it.each(['昨天午后', '刚才在干嘛？', '明天你穿什么？', '假装去购物', 'What were you wearing yesterday?'])(
+    'does not accept a generated current event for "%s" even with the default mode', async query => {
+      const deps = dependencies({ request_type: 'now', action: 'generate_new_fact', generated_event: scene });
+      const result = await timelineResolve({ query }, deps);
+      expect(result.result?.consumption.fact.status).toBe('empty');
+      expect(result.resolution_summary.writes_attempted).toBe(0);
+      expect(await deps.store.queryEvents()).toEqual([]);
+    },
+  );
+
   it('reads history without legacy extraction, current profile prose or a generated substitute', async () => {
     const deps = dependencies({ request_type: 'past_point', action: 'generate_new_fact', generated_event: scene });
     const contract = emptyPersonaContract();
@@ -50,6 +60,14 @@ describe('Timeline input and model boundaries', () => {
     expect(result.transition).toBeUndefined();
     expect(await deps.store.queryEvents()).toEqual([]);
   });
+
+  it.each([['JP/Kyoto', 'Asia/Tokyo'], ['AU/Sydney', 'Australia/Sydney'], ['US/Seattle', 'America/Los_Angeles']])(
+    'accepts the country-qualified name %s without guessing a catalog region', async (city, timezone) => {
+      const deps = dependencies();
+      const result = await timelineTransition({ ...scene, city }, deps);
+      expect(result.ok).toBe(true);
+      expect((await deps.store.queryEvents())[0]?.timezone).toBe(timezone);
+    });
 
   it('binds a relocation to the destination, preserving the instant, event ID and wire digest input', async () => {
     const deps = dependencies();
@@ -276,6 +294,7 @@ describe('Timeline input and model boundaries', () => {
   ])('preserves the instant and groups %s by the request timezone', async (timestamp, expected) => {
     const deps = dependencies({ action: 'generate_new_fact', generated_event: { ...scene, timestamp } });
     const result = await timelineResolve({ query: '午后' }, deps);
+    expect(result.result?.consumption.query.preset).toBe('past_point');
     expect(result.result?.episodes[0]).toMatchObject({
       timestamp: expected, local_date: '2026-12-25', timezone: anchor.timezone,
     });

@@ -7,6 +7,7 @@
 | 我想…… | 从哪里开始 | 如何确认 |
 | --- | --- | --- |
 | 让 Agent 接得上之前的场景 | [安装与升级](install.md) | 用 `/timeline` 核对当前事件和近期数量，再跟着[散步示例](timeline-consumption-protocol.md#用一次散步验证读写)试一遍 |
+| 让首句自拍和追问一致 | [设计决策](adr/0001-current-scene.md) · [术语](../GLOSSARY.md) | 按[三件套联合验收](interaction-acceptance.md#三件套联合验收)核对事件、观察时间、光照与衣物 |
 | 调整主动问候 | [开启、暂停和排障](proactive-greeting.md) | 先确认收件人和授权，再核对静默时间与回复状态 |
 | 只改问候的距离或语气 | [公开接收偏好](proactive-greeting.md#公开接收偏好) | 改当前工作区的一行，查看[时间算例](proactive-greeting.md#问候要等多久) |
 | 接自己的问卷或提醒服务 | [中文接入指南](protocols/interaction-preferences/v1/guide.zh-CN.md) | 用 Node.js 离线运行[互通示例](protocols/interaction-preferences/v1/examples/verify.mjs) |

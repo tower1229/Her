@@ -104,6 +104,7 @@
     "assets/cities.json",
     "assets/cities.md",
     "docs",
+    "GLOSSARY.md",
     "CHANGELOG.md",
     "openclaw.plugin.json",
     "LICENSE",

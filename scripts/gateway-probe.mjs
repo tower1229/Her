@@ -150,7 +150,7 @@ async function send(client, signal, sessionKey, message) {
   return receipt.message;
 }
 
-async function checkConversation({ sendChat: chat, port, token, mockServer, workspace }) {
+async function checkConversation({ sendChat: chat, port, token, mockServer, workspace, clock }) {
   const sessionKey = 'agent:main:v3-smoke-' + randomUUID();
   const sendChat = message => chat(sessionKey, message);
   const resolve = args => invokeTool(port, token, 'timeline_resolve', args, sessionKey);
@@ -174,6 +174,12 @@ async function checkConversation({ sendChat: chat, port, token, mockServer, work
     JSON.stringify(selfieAnchor),
   );
   assert.equal(selfieAnchor.result.consumption.scene.lighting_hint, '暖橙色落日逆光');
+  assert.equal(selfieAnchor.result.consumption.scene.daylight_phase, 'dusk');
+  fs.writeFileSync(clock, '2026-12-30T18:05:00+08:00');
+  const night = (await resolve({ mode: 'read_only_fast' })).result.consumption.scene;
+  assert.equal(night.event_id, selfieAnchor.result.consumption.scene.event_id);
+  assert.equal(night.daylight_phase, 'dark');
+  assert.match(night.lighting_hint, /dark night outside/);
 
   // 2. Direct zero-tool answer via before_prompt_build using just-extracted balcony scene (TC-01.1)
   const reqBeforeDirect = mockServer.requests.length;
@@ -185,6 +191,7 @@ async function checkConversation({ sendChat: chat, port, token, mockServer, work
   assert.ok(directMainReqs[0].systemText.includes('Timeline v3:'));
   assert.ok(directMainReqs[0].rawUserText.includes('[TIMELINE_ACTIVE_SCENE]'));
   assert.ok(directMainReqs[0].rawUserText.includes('家中阳台'));
+  assert.ok(directMainReqs[0].rawUserText.includes('lighting=' + night.lighting_hint));
 
   // 3. Explicit zero-LLM transition via chat tool call (TC-08.1)
   await sendChat('陪我出去散步吧');
@@ -211,7 +218,11 @@ export async function runGatewayE2e(hostRoot, pluginRoot, nodeBin, pluginId, opt
     const { workspace, env, token } = prepareGateway({ temp, nodeBin, port, pluginRoot, pluginId, mockServer, configure: options.configure });
     const args = [path.join(hostRoot, 'openclaw.mjs'), 'gateway', 'run', '--port', String(port), '--bind', 'loopback'];
     const windows = process.platform === 'win32';
-    if (options.clock) args.unshift('--import', new URL('./interaction/test-clock.mjs', import.meta.url).href);
+    if (!options.verify) {
+      env.HER_TEST_CLOCK = path.join(temp, 'clock');
+      fs.writeFileSync(env.HER_TEST_CLOCK, '2026-12-30T17:45:00+08:00');
+    }
+    if (options.clock || !options.verify) args.unshift('--import', new URL('./interaction/test-clock.mjs', import.meta.url).href);
     if (windows) args.unshift('--import', new URL('./gateway-shutdown.mjs', import.meta.url).href);
     gateway = watch(spawn(nodeBin, args, {
       cwd: workspace, env, windowsHide: true, stdio: windows ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore',
@@ -237,7 +248,8 @@ export async function runGatewayE2e(hostRoot, pluginRoot, nodeBin, pluginId, opt
       return (await receive(client, lifetime.signal, 30_000)).messages;
     };
     const invoke = (session, tool, args) => invokeTool(port, token, tool, args, session);
-    return await (options.verify ?? checkConversation)({ sendChat, history, invoke, port, token, mockServer, workspace });
+    return await (options.verify ?? checkConversation)({ sendChat, history, invoke, port, token, mockServer, workspace,
+      clock: env.HER_TEST_CLOCK });
   } catch (error) {
     failure = error;
     throw error;

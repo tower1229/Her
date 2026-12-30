@@ -4,13 +4,11 @@
 
 ## 按变化选择验证
 
-本轮旅行与购物按 `src/core/life_scene.ts` 建立场景，`src/runtime/life_window.ts` 在正常交互时推进时间。启用联动后，`src/runtime/selfie.ts` 注册 `stella_selfie` 并把当前轮转场结果交给相机。用 `src/tools/life_scene.test.ts` 和 `scripts/interaction/photo-gateway.mjs` 验证换装、行程和回图。
-
-`src/camera/` 是随仓快照。`node scripts/vendor-stella.mjs` 只核对摘要。仅在需要更新快照时传入已审查的 Stella 仓库路径，再检查差异并运行 `npm run verify`。
-
-- **查询与显式变更**。先检查本轮 `[TIMELINE_V3_CONTEXT]` 或 `[TIMELINE_ACTIVE_SCENE]` 是否已提供事实。`timeline_resolve` 查当前场景用 `read_only_fast`，查历史用 `read_only` 与原始时间线索。核对 `result.consumption.fact.status`，空结果不能编造记录。只有明确变更才走 `timeline_transition`。照片或构图调整本身不触发状态写入。见 `src/tools/timeline_boundaries.test.ts`。
+- **生活与穿搭**。购物和行程见 `src/core/life_scene.ts`、`src/runtime/life_window.ts`。结合 `src/lib/inherit-appearance.ts` 检查当日穿搭继承和换装原因。区分当前无活跃事件、允许模型补全以及回复后的提取，见[时间线架构](../../../../docs/architecture.md)。
+- **原生拍照**。只有独立插件 Stella 注册 `stella_selfie`。Her 的 `src/runtime/scene_provider_bridge.ts` 通过进程内 `SceneProvider v2` 提供 `observeCurrent` 和只读回看，兼容 `SceneProvider v1` 只读访问。检查 `src/runtime/current_scene.ts` 和 `scripts/interaction/observe-gateway.mjs` 的首句自拍、同轮问拍和过期追问。用 `src/runtime/scene_provider_bridge.test.ts` 检查工作区、一次性凭证和本轮转场绑定。用 `src/tools/life_scene.test.ts` 和 `scripts/interaction/photo-gateway.mjs` 验证换装、行程和回图。
+- **查询与显式变更**。先检查本轮 `[TIMELINE_V3_CONTEXT]` 或 `[TIMELINE_ACTIVE_SCENE]` 是否已提供事实。`timeline_resolve` 查当前场景用 `read_only_fast`，查历史用 `read_only` 与原始时间线索。核对 `result.consumption.fact.status`，空结果不能编造记录。只有明确变更才走 `timeline_transition`。纯当前自拍须由相机预检后再向 Her 请求观察。拉近上一张用 `intent: "previous"` 只读回看。见 `src/tools/timeline_boundaries.test.ts`。
 - **注入和异步提取**。核对 `before_prompt_build`、`after_tool_call` 与 `agent_end` 的执行顺序、Agent 隔离和去重。检查采访与初始化轮次的跳过条件，防止后台提取重复写入。见 `src/runtime/openclaw_plugin_runtime.test.ts` 和 `src/runtime/background_extractor.test.ts`。
-- **上下游**。按 `docs/tri-component-contract-v2.md` 区分庄颜的人格变更和 Stella 的只读场景消费。交互偏好不能替代主动联系授权。主动问候还要核对 `docs/proactive-greeting.md` 的预检与静默条件。
+- **上下游**。按 `docs/tri-component-contract-v2.md` 区分庄颜的人格变更和 Stella 的相机访问和 Her 的当下观察。交互偏好不能替代主动联系授权。主动问候还要核对 `docs/proactive-greeting.md` 的预检与静默条件。
 
 宿主注册或安装行为变化时，先构建再按 `CONTRIBUTING.md` 使用 `npm run test:e2e` 验证隔离 Gateway 和模拟模型。跨组件联调另查 `docs/interaction-acceptance.md`。
 

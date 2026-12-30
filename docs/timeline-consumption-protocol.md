@@ -12,7 +12,7 @@
 | 从已有记录里找昨晚的活动 | `{"mode":"read_only","query":"昨晚在做什么？"}` | 可能 | 否 |
 | 允许结合人物作息补出一段场景 | `{"mode":"allow_generate","query":"现在在做什么？"}` | 可能 | 可以，须通过校验 |
 
-`allow_generate` 是默认模式。后两种模式需要非空 `query`。当查询明确指向现在且命中活跃的短时场景时，直接返回已有场景。`read_only_fast` 始终查当前状态，即使给了历史问题也不会转做历史检索。它先找短时场景，再看持续事件。
+`allow_generate` 是默认模式。已识别的历史、假设和未来问题只读，省略模式也不能借机写入当下。后两种模式需要非空 `query`。当查询明确指向现在且命中活跃的短时场景时，直接返回已有场景。`read_only_fast` 始终查当前状态，即使给了历史问题也不会转做历史检索。它先找短时场景，再看持续事件。
 
 ## 读取返回值
 
@@ -48,18 +48,20 @@ function currentScene(payload) {
 
 “你好”或一般任务只需回答当前问题。Her 在 `prependSystemContext` 中提供简短指引，有活动时可附 `[TIMELINE_SILENT_BACKGROUND]`。不要主动报备地点、衣服或灯光。
 
-问及时间、近况、场景、穿着、自拍或切换时，`prependContext` 可附 `[TIMELINE_V3_CONTEXT]`。有活跃短时场景时，才会生成包含场景 ID、地点、活动、外观和光线等细节的 `[TIMELINE_ACTIVE_SCENE]`。近期窗口默认 72 小时，[可配置](architecture.md#运行配置)。已足够回答时不必再调用工具。
+问及时间、近况、场景、穿着、自拍或切换时，`prependContext` 可附 `[TIMELINE_V3_CONTEXT]`。有活跃短时场景或持续活动时，会生成包含场景 ID、地点、活动、外观和光线等细节的 `[TIMELINE_ACTIVE_SCENE]`。近期窗口默认 72 小时，[可配置](architecture.md#运行配置)。已足够回答时不必再调用工具。
 
 ## 视觉消费者怎样取值
 
-先检查 `ok === true` 且 `result.consumption.fact.status === "present"`。优先取 `scene.location` 的近景和 `scene` 的结构化地理字段。`selfie_ready.location` 为兼容旧消费者可能含城市前缀，不要把它整段转交给图像模型。拍摄当前画面用 `read_only_fast`，历史回忆用 `read_only` 和原始锚点。
+先检查 `ok === true` 且 `result.consumption.fact.status === "present"`。优先取 `scene.location` 的近景和 `scene` 的结构化地理字段。`selfie_ready.location` 为兼容旧消费者可能含城市前缀，不要把它整段转交给图像模型。原生 Stella 经预检后调用 [SceneProvider v2](tri-component-contract-v2.md#视觉工具如何接入) 的 `observeCurrent`，接收下表中适合取景的字段子集。旧版接口拍摄当前画面用 `read_only_fast`。历史回忆用 `read_only` 和原始锚点。`intent: "previous"` 按原事件 ID 和观察时间重新构图。
 
 | 用途 | 可选字段 |
 | --- | --- |
-| 时间与地点 | `event_id`、`city`、`city_id`、`city_selector`、`calendar_date`、`local_timestamp`、`timezone`、`estimated_duration_minutes` |
+| 时间与地点 | `event_id`、`city`、`city_id`、`city_selector`、`calendar_date`、`local_timestamp`、`observed_timestamp`、`timezone`、`season`、`time_of_day`、`daylight_phase`、`estimated_duration_minutes` |
 | 连贯性 | `activity_mode`、`continuity_relation`、`appearance_change_expected`、`appearance_change_reason` |
 | 画面 | `emotion_secondary`、`environment_mood`、`social_context`、`location_props`、`lighting_hint`、`framing_hint` |
 | 长事件中的一段 | `parent_event_tag`、`parent_event_phase`、`parent_event_progress` |
+
+`local_timestamp` 是活动起始时刻，`observed_timestamp` 是观察时刻。当前视图的当地日期、季节和光照按后者计算。同一活动可从黄昏延续到夜晚。相机采用提供的明暗和实际穿着。
 
 城市由[离线表](../assets/cities.md)复核。已有记录缺少城市、重名或时区冲突时，省略城市和依赖它的地标，不从现在的档案倒推过去或旅行地点。只在同一长事件内且未指定新城市时沿用父事件已核实的地点。城市和时间不证明天气或用户位置。Her 不会在建档时自动生成或写入头像。
 
@@ -68,6 +70,8 @@ function currentScene(payload) {
 没有父事件、预计时长严格超过阈值（默认 120 分钟）的记录属于持续事件。系统默认向前查 7 天内仍在进行的事件，近期窗口更长时会扩大扫描范围。是否仍在进行取决于开始、预计时长和实际结束时间。
 
 只读快查可能返回整段旅行。允许生成时，可将“正在车站等车”作为当前阶段。`parent_event_tag` 必须对应当前活跃的父事件 ID。`parent_event_phase` 描述阶段，`parent_event_progress` 范围为 0 到 1。已带父标记的阶段不再递归拆分。
+
+当下观察只细化“工作中”这类信息不足的持续活动，不拆分已确认的行程。子事件沿用父事件的地点和穿着，结束时间不晚于父事件。沿用已有的取景条件和经核实的公共场所时，缺失的字段直接省略，保证记录能写入宿主的 JSON 存储。下一次提问和拍照共用这段细节。
 
 ## 明确切换场景
 

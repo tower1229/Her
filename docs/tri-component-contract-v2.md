@@ -10,13 +10,13 @@
 | 了解人物长期特征 | 庄颜或兼容导出方 → Her | [PERSONA_PROFILE.md](PERSONA_PROFILE.md) | 不需要读取庄颜的状态库 |
 | 在受管建档后记录初始场景 | 庄颜 → Her | `persona_lifecycle_v2` | 不要求生成头像 |
 | 把确认过的稳定变化交回人物档案 | Her → 庄颜 | `after_tool_call_v2` | 不直接写受管文件 |
-| 为自拍等用途读取场景 | Her → Stella-Selfie 或其他消费者 | [`result.consumption`](timeline-consumption-protocol.md) | 不要求修改人物档案 |
+| 为自拍取得场景 | Stella-Selfie → Her → Stella-Selfie | [SceneProvider v2](#视觉工具如何接入) 取得可见字段，v1 保持只读 | 只有 Her 可以补全角色的当下，拍照不修改人物档案 |
 
-**两套版本独立演进。** v1 定义用户偏好，v2 描述现有插件如何交换生命周期和演化事件。使用偏好的第三方无需发出或伪装任何工具事件。下文描述 Her 和庄颜这一侧的接口，其他插件如何启用自身能力以其实现为准。
+**各协议独立演进。** Interaction Preferences v1 定义用户偏好，两个 v2 事件分别传递建档结果和长期变化，SceneProvider v2 提供当下观察和只读回看，v1 保持只读。读取偏好的第三方无需发出工具事件。
 
 ## 偏好和人物档案分别读取
 
-[OpenClaw 绑定](protocols/interaction-preferences/v1/openclaw.md)使用同一用户工作区里的 `USER.md`。庄颜在初始化时写入五项，受管私聊按本轮请求选择行为。Her 只在已授权的问候中读取三项。外显与情绪上限约束措辞，亲近值还改变等待门槛。
+[OpenClaw 绑定](protocols/interaction-preferences/v1/openclaw.md)使用同一用户工作区里的 `USER.md`。庄颜支持五项偏好，只写入已确认的值，受管私聊按本轮请求选择行为。Her 在已授权的问候中使用其中三项。外显与情绪上限约束措辞，亲近值还改变等待门槛。
 
 - 手写一个合法字段也可互通。无需新建 JSON、触发事件或更新人物版本。
 - `persona/PERSONA_PROFILE.md` 提供长期人物事实。只有 USER 文件或区块确实缺失，Her 才会考虑 PROFILE 里的兼容亲近值。部分区块不从旧档案补全。
@@ -125,13 +125,19 @@
 
 Her 以绝对时刻比较出发和预计抵达，在下一次正常交互取景前推进。计划未开始仍用原现场，跨国在途时可以没有城市，抵达后按目的地时区显示。只有明确迁居才变更常住地。店名需和城市共同核验。当前公共场所表收录[上海前滩太古里](https://www.swireproperties.com/zh-cn/portfolio/current-developments/taikoo-li-qiantan/)，不代表具体店铺和库存。未知名称不自动上图，明确指定的地点有冲突时需澄清。
 
-- `try_on` 记录试穿品、原穿着和镜面条件。再次试穿替换这一件。`return_item` 恢复原穿着。`leave_shop` 归还仍在试穿的衣物并进入室外步行区。只有 `buy` 确认成交，价格取自已记录的 `priceYuan`。
-- 同一轮先完成转场，再调用 `stella_selfie`。例如 `{"mode":"mirror"}` 由插件核对事件 ID，提取穿搭、光线和可见环境。室内省略城市和场所，室外只提供核实过的地点。没有镜子时说明条件。当前拍照和拉近镜头都不会改写事件。
+- 出发城市未知时先等用户确认，再记录已确认的当前位置并发起行程。宿主提供 `runId` 时，行程或购物操作失败后，同一轮只能修正结构化操作。普通转场、自然语言指令和自动补全不能代替它，拍摄也须等到操作成功。
+- `try_on` 记录试穿品、原穿着和镜面条件。试穿风衣会替换原外套，保留原有牛仔裤等搭配。`return_item` 恢复原穿着。`leave_shop` 归还仍在试穿的衣物并进入室外步行区。只有 `buy` 确认成交，价格取自已记录的 `priceYuan`。
+- 同一轮先完成转场，再调用 `stella_selfie`。例如 `{"mode":"mirror"}` 由插件核对事件 ID，提取穿搭、光线和可见环境。室内省略城市和场所，室外只提供核实过的地点。没有镜子时说明条件。拍照不触发换装或购买，回看也不会恢复已结束的活动。
 - `intent=history` 只查过去事件。试衣检索可以用 `试穿橘色风衣`，记录不足或含糊时不生成。`intent=creative` 使用指定的布景及核实过的可选城市，不读当前场景。回忆和想象都不改变现状。
 
-Her 按 [Stella-Selfie](https://github.com/tower1229/Stella-Selfie) 的 MIT-0 许可内置版本化源码。在开发目录用 `node scripts/vendor-stella.mjs` 验证快照。只有维护者升级时需要运行 `node scripts/vendor-stella.mjs <已审查的源码目录>`，复核两个项目的城市表、模块指纹和联合验收。用户安装包不依赖相邻仓库。
-
 ## 视觉工具如何接入
+
+[Stella-Selfie](https://github.com/tower1229/Stella-Selfie) 独立注册 `stella_selfie`。双方各持一份无依赖的接口声明（`src/runtime/scene_provider_protocol.ts`），在同一进程按 Agent 和工作区真实路径发现提供者，优先 `Symbol.for("openclaw.ecosystem.scene-provider.v2")`，兼容 `openclaw.ecosystem.scene-provider.v1`。相机选项见[安装指南](install.md#启用原生自拍)。
+
+1. 若本轮由本人私聊明确请求当前照片，Her 在提示钩子中记录调用范围。纯自拍请求暂不推进生活。宿主的 `before_tool_call` 为该工具调用签发 30 秒、单次使用的凭证。Her 核对运行 ID、工具调用 ID、Agent、会话和工作区。v1 和 v2 共用凭证，失败后不能切换接口重试。
+2. Stella 先核验权限、工作区、模型、画幅和头像。普通当前照片调用 `v2.observeCurrent`，只传身份和取消信号。Her 优先核对已提交转场或同轮问答事件。有可信请求且没有指定事件时，才可以推进到期行程或补全日常活动。缺少补全授权时只能复用可读事件。镜拍不能借此创造镜子。凭证过期、转场失败或事件 ID 不符都停止。
+3. 历史用 `readScene` 的 `read_only`。同会话拉近上一张用 `revisitScene` 和 `{ eventId, observedAt }`，检查原事件的有效区间和人格重建界限。v1 只有 `readScene`，当前使用 `read_only_fast`。两版只接受明确的只读模式。
+4. v2 只返回[场景视图](timeline-consumption-protocol.md)的取景字段和预期事件 ID。只有 Stella 持有参考图、拼装图像提示和构造 `details.sourceReply`。上一张引用保存在当前进程的会话内存中，无法证明外部渠道送达。独立创作须明确指定布景。已联动的取景失败不能改用创作照。
 
 建档事件的可选字段 `home_city_id`、`home_area` 可与城市、国家和时区共同复核。迁居仍使用上面的 v1 补丁和摘要。城市不明或场景城市与迁居目标冲突时，在提交前拒绝。迁居后只采用所属城市匹配的环境描写。
 

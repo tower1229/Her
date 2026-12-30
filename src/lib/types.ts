@@ -94,6 +94,7 @@ export interface TimelineConsumptionScene extends Pick<SceneFacts, 'place' | 'ca
   city_id?: string;
   city_selector?: string;
   season?: 'spring' | 'summer' | 'autumn' | 'winter';
+  daylight_phase?: 'daylight' | 'dusk' | 'dark';
   calendar_date?: string;
   local_timestamp?: string;
   observed_timestamp?: string;

@@ -5,8 +5,8 @@ import {
   TimelineEventV3,
 } from '../lib/types';
 import { ActivityMode } from '../lib/timeline_semantics';
-import { formatTimestampInTimeZone, parseTimestampParts } from '../lib/time-utils';
-import { buildWorldRhythmSlot } from './world_rhythm';
+import { formatTimestampInTimeZone } from '../lib/time-utils';
+import { buildWorldRhythmSlot, type WorldRhythmSlot } from './world_rhythm';
 import { projectEpisode } from './scene_city';
 
 export const READ_ONLY_FAST_EMPTY_DEBOUNCE_MINUTES = 30;
@@ -34,40 +34,41 @@ export function defaultDurationForActivityMode(activityMode?: ActivityMode | str
   }
 }
 
-export function inferTimeOfDay(
-  timestamp: string,
-  season?: 'spring' | 'summer' | 'autumn' | 'winter',
-): 'morning' | 'afternoon' | 'evening' | 'night' {
-  const parts = parseTimestampParts(timestamp);
-  const hour = parts?.hour ?? 12;
-  if (hour >= 5 && hour < 12) return 'morning';
-  if (hour >= 12 && hour < 17) return 'afternoon';
-  const nightStart = season === 'winter' ? 18 : season === 'summer' ? 20 : 19;
-  if (hour >= 17 && hour < nightStart) return 'evening';
-  return 'night';
+export { inferTimeOfDay } from './world_rhythm';
+
+function consistentWithLight(value: string | undefined, slot: WorldRhythmSlot) {
+  if (!value?.trim()) return false;
+  const phase = slot.daylight_phase;
+  if (phase !== 'dusk' && /落日|夕阳|黄昏|日落|晚霞|sunset|golden[ -]hour|dusk/i.test(value)) return false;
+  if (slot.time_of_day !== 'night' && /夜晚|夜色|夜景|\bnight\b/i.test(value)) return false;
+  if (phase !== 'dark' && /天黑|天色已黑|dark outside/i.test(value)) return false;
+  if ((slot.time_of_day !== 'morning' || phase !== 'dark') && /天还没亮|before dawn/i.test(value)) return false;
+  return phase !== 'dark' || !/日光|阳光|晨光|自然光|白昼|午后|天亮|daylight|sunlight|sunny|natural.*?light|sunrise/i.test(value);
 }
 
-function deriveLightingHint(event: TimelineEventV3, timeOfDay: string): string {
-  if (event.lighting_hint?.trim()) return event.lighting_hint.trim();
+function deriveLightingHint(event: TimelineEventV3, slot: WorldRhythmSlot): string {
+  if (consistentWithLight(event.lighting_hint, slot)) return event.lighting_hint!.trim();
   const loc = `${event.location} ${event.action}`.toLowerCase();
   const isOutdoor = event.capture?.view === 'outdoor' || (event.capture?.view !== 'interior' &&
     /park|公园|street|街边|步行街|river|[江湖海][畔岸边滩]|beach|outdoor|户外|散步|跑步/.test(loc));
-  if (timeOfDay === 'night') {
-    if (isOutdoor) return 'soft ambient street lighting at night';
+  if (slot.daylight_phase === 'dark') {
+    const early = slot.time_of_day === 'morning';
+    if (isOutdoor) return early ? 'soft ambient street lighting before dawn' : 'soft ambient street lighting at night';
     if (/window|窗|阳台|balcony|cafe|咖啡/.test(loc)) {
-      return 'soft warm indoor lamp light with dark night outside the window';
+      return early ? 'soft warm indoor lamp light with dark sky before dawn outside the window'
+        : 'soft warm indoor lamp light with dark night outside the window';
     }
     return 'soft warm indoor lamp light';
   }
   if (/window|窗|阳台|balcony|cafe|咖啡/.test(loc)) {
-    return timeOfDay === 'evening' ? 'warm sunset backlight through window' : 'soft natural window light';
+    return slot.daylight_phase === 'dusk' ? 'warm sunset backlight through window' : 'soft natural window light';
   }
   if (isOutdoor) {
-    if (timeOfDay === 'morning') return 'crisp morning daylight';
-    if (timeOfDay === 'afternoon') return 'bright natural outdoor daylight';
+    if (slot.time_of_day === 'morning') return 'crisp morning daylight';
+    if (slot.daylight_phase === 'daylight') return 'bright natural outdoor daylight';
     return 'warm golden-hour outdoor light';
   }
-  if (timeOfDay === 'evening') return 'warm indoor evening light';
+  if (slot.daylight_phase === 'dusk') return 'warm indoor evening light';
   return 'natural soft indoor daylight';
 }
 
@@ -96,14 +97,14 @@ function deriveLocationProps(event: TimelineEventV3): string[] {
   return props;
 }
 
-function deriveEnvironmentMood(event: TimelineEventV3, timeOfDay: string, clockIso = event.timestamp): string {
-  if (event.environment_mood?.trim()) return event.environment_mood.trim();
-  const slot = buildWorldRhythmSlot(clockIso);
+function deriveEnvironmentMood(event: TimelineEventV3, slot: WorldRhythmSlot): string {
+  if (consistentWithLight(event.environment_mood, slot)) return event.environment_mood!.trim();
+  const timeOfDay = slot.time_of_day;
   const parts: string[] = [];
   if (timeOfDay === 'morning') parts.push('morning calm');
   else if (timeOfDay === 'afternoon') parts.push('soft daytime focus');
   else if (timeOfDay === 'evening') parts.push('warm evening atmosphere');
-  else parts.push('quiet night interior');
+  else parts.push('quiet night');
 
   if (slot?.holiday_key) parts.push('holiday rhythm');
   else if (slot && !slot.weekday) parts.push('weekend ease');
@@ -140,12 +141,12 @@ export function buildConsumptionSceneFromEvent(
     }
   }
   const clockIso = observedLocal ?? event.timestamp;
-  const slot = buildWorldRhythmSlot(clockIso, city?.country_code, event.timezone);
-  const timeOfDay = inferTimeOfDay(clockIso, slot?.season);
-  const lightingHint = deriveLightingHint(event, timeOfDay);
+  const slot = buildWorldRhythmSlot(clockIso, city?.country_code, event.timezone, city?.latitude);
+  if (!slot) throw new Error('Invalid scene clock');
+  const lightingHint = deriveLightingHint(event, slot);
   const framingHint = deriveFramingHint(event);
   const locationProps = deriveLocationProps(event);
-  const environmentMood = deriveEnvironmentMood(event, timeOfDay, clockIso);
+  const environmentMood = deriveEnvironmentMood(event, slot);
   const socialContext = deriveSocialContext(event);
   const summary = `${event.location}，${event.action}（穿着：${event.appearance.replace(/[。.!！]+$/, '')}，情绪：${event.emotion_primary}）`;
 
@@ -157,11 +158,12 @@ export function buildConsumptionSceneFromEvent(
     emotion_primary: event.emotion_primary,
     ...(event.emotion_secondary ? { emotion_secondary: event.emotion_secondary } : {}),
     appearance: event.appearance,
-    time_of_day: timeOfDay,
+    time_of_day: slot.time_of_day,
+    daylight_phase: slot.daylight_phase,
     summary,
     ...(city ? { city: city.city, city_id: city.id, city_selector: city.selector } : {}),
-    ...(slot?.season ? { season: slot.season } : {}),
-    calendar_date: event.local_date,
+    season: slot.season,
+    calendar_date: slot.calendar_date,
     local_timestamp: event.timestamp,
     ...(observedLocal ? { observed_timestamp: observedLocal } : {}),
     timezone: event.timezone,

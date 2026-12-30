@@ -16,6 +16,18 @@ describe('consumption_view — Stella-Selfie visual contract (TC-09)', () => {
       source: 'async_agent_end', confidence: 0.9, fingerprint: 'fp-home',
     };
     const scene = buildConsumptionSceneFromEvent(home);
+    for (const timestamp of ['2026-12-27T05:30:00+08:00', '2026-12-27T20:30:00+08:00']) {
+      const night = buildConsumptionSceneFromEvent({ ...home, timestamp, location: '家中窗边', lighting_hint: 'soft natural window light' });
+      expect(night.lighting_hint).toMatch(/lamp/);
+      expect(night.lighting_hint).not.toMatch(/natural window light/);
+      expect(night.lighting_hint).toContain(night.time_of_day === 'morning' ? 'before dawn' : 'dark night');
+    }
+    const dawn = buildConsumptionSceneFromEvent({ ...home, timestamp: '2026-12-27T05:30:00+08:00',
+      capture: { view: 'outdoor', mirror: 'unknown' }, location: '户外步道', lighting_hint: 'soft ambient street lighting at night' });
+    expect(dawn.lighting_hint).toBe('soft ambient street lighting before dawn');
+    const later = buildConsumptionSceneFromEvent({ ...home, timestamp: '2026-12-27T20:30:00+08:00',
+      location: '家中窗边', lighting_hint: dawn.lighting_hint });
+    expect(later.lighting_hint).toContain('dark night');
     expect(scene.lighting_hint).toMatch(/indoor/);
     expect(scene.location_props ?? []).toEqual([]);
     expect(scene.summary).not.toContain('。，');

@@ -2,6 +2,7 @@ import { TimelineEventV3 } from '../lib/types';
 import type { TimelineRow } from '../../timeline-operation-api';
 import { KeyedStoreV2Like } from './keyed_store_adapter';
 import { timestampMillis } from '../lib/timeline-time';
+import { unspecifiedAppearance } from '../lib/inherit-appearance';
 
 export const TIMELINE_EVENTS_NAMESPACE = 'timeline-events-v3';
 const PAGE_SIZE = 64;
@@ -24,7 +25,12 @@ export interface RecentWindowSnapshot {
   activeEvents: TimelineEventV3[];
 }
 
-type SceneMode = 'interrupt' | 'append' | 'insert_micro_task' | 'initialize' | 'rebuild' | 'implicit' | 'generated';
+type SceneMode = 'interrupt' | 'append' | 'insert_micro_task' | 'initialize' | 'rebuild' | 'implicit' | 'generated' | 'observation';
+
+export interface ScenePrecondition {
+  revision: number;
+  assertActive?: () => void;
+}
 
 interface CommitResult {
   written: boolean;
@@ -51,6 +57,14 @@ export function isEventActiveAt(event: TimelineEventV3, nowMs: number): boolean 
 
 function isMacro(event: TimelineEventV3, threshold: number): boolean {
   return !event.parent_event_tag && event.estimated_duration_minutes > threshold;
+}
+
+// Two tools may commit in a single clock tick. Random UUID order must not
+// resurrect a superseded journey or its clothing when the next turn is late.
+function chronological(a: TimelineEventV3, b: TimelineEventV3) {
+  return parseInstantMs(a.timestamp) - parseInstantMs(b.timestamp) ||
+    Number(a.status === 'active') - Number(b.status === 'active') ||
+    Number(Boolean(a.parent_event_tag)) - Number(Boolean(b.parent_event_tag));
 }
 
 function truncated(event: TimelineEventV3, endedAt: string): TimelineEventV3 {
@@ -125,6 +139,19 @@ export class TimelineEventStore {
     return typeof event === 'object' && event.event_id === eventId ? event : null;
   }
 
+  // A camera reference is not a grant to read a previous persona's timeline.
+  async atObservation(eventId: string, observedAt: string, now: string) {
+    const time = parseInstantMs(observedAt);
+    if (!Number.isFinite(time) || time > parseInstantMs(now)) return;
+    const event = await this.getEventById(eventId);
+    if (!event) return;
+    const start = parseInstantMs(event.timestamp);
+    const epoch = await this.getEpochStartMs();
+    if ((epoch !== undefined && start < epoch) || time < start) return;
+    const end = event.ended_at ? parseInstantMs(event.ended_at) : start + event.estimated_duration_minutes * MINUTE;
+    return time < end ? event : undefined;
+  }
+
   async queryEvents(options: QueryEventsOptions = {}): Promise<TimelineEventV3[]> {
     const limit = Math.min(MAX_SEARCH_ROWS, Math.max(1, options.limit ?? 20));
     const from = options.fromIso ? parseInstantMs(options.fromIso) : undefined;
@@ -146,7 +173,7 @@ export class TimelineEventStore {
     for await (const event of this.scan(midnight - 14 * 3_600_000, upper)) {
       if (event.local_date === localDate) events.push(event);
     }
-    return events.reverse();
+    return events.sort(chronological);
   }
 
   async listRecentWindow(
@@ -162,23 +189,32 @@ export class TimelineEventStore {
       if (isEventActiveAt(event, nowMs)) activeEvents.push(event);
     }
     return {
-      nowIso, activeEvents, recentEvents: recentEvents.reverse(),
+      nowIso, activeEvents, recentEvents: recentEvents.sort(chronological),
       activeMacro: activeEvents.find((e) => isMacro(e, macroThresholdMinutes)) ?? null,
       activeInstant: activeEvents.find((e) => !isMacro(e, macroThresholdMinutes)) ?? null,
     };
   }
 
-  private async mutate<T>(plan: () => Promise<{ changes: TimelineEventV3[]; result: T; epochStartIso?: string }>): Promise<T> {
+  async readRevision(): Promise<number> {
+    const revision = await this.store.lookup(this.partition + 'revision') ?? 0;
+    if (typeof revision !== 'number' || !Number.isSafeInteger(revision)) throw new Error('Invalid timeline revision');
+    return revision;
+  }
+
+  private async mutate<T>(
+    plan: (revision: number) => Promise<{ changes: TimelineEventV3[]; result: T; epochStartIso?: string }>,
+    assertActive?: () => void,
+  ): Promise<T> {
     if (!this.store.createOperation) throw new Error('Timeline requires atomic state operations');
     const operation = this.store.createOperation([this.store], {
       moduleName: 'timeline-operation-api.js', exportName: 'executeTimelineCommit',
     });
     const partition = this.partition;
     for (let attempt = 0; attempt < MAX_CONFLICT_RETRIES; attempt++) {
-      const revision = await this.store.lookup(partition + 'revision') ?? 0;
-      if (typeof revision !== 'number') throw new Error('Invalid timeline revision');
-      const { changes, result, epochStartIso } = await plan();
+      const revision = await this.readRevision();
+      const { changes, result, epochStartIso } = await plan(revision);
       if (!changes.length) return result;
+      assertActive?.();
       const receipt = await operation.execute({
         type: 'commit',
         input: {
@@ -196,6 +232,21 @@ export class TimelineEventStore {
 
   async putEvent(event: TimelineEventV3): Promise<string> {
     return this.mutate(async () => ({ changes: [event], result: this.partition + makeTimelineEventKey(event) }));
+  }
+
+  // Enrich an old placeholder without creating a second activity or rewriting
+  // an actual garment, fitting, past event or previous persona.
+  async fillCurrentAppearance(eventId: string, appearance: string, now: string, guard: ScenePrecondition) {
+    if (unspecifiedAppearance(appearance)) return false;
+    return this.mutate<boolean>(async revision => {
+      if (guard.revision !== revision) return { changes: [], result: false };
+      const window = await this.listRecentWindow(now);
+      const event = window.activeInstant ?? window.activeMacro;
+      if (!event || event.event_id !== eventId || event.fitting || !unspecifiedAppearance(event.appearance)) {
+        return { changes: [], result: false };
+      }
+      return { changes: [{ ...event, appearance }], result: true };
+    }, guard.assertActive);
   }
 
   async truncateEvent(eventId: string, endedAtIso: string): Promise<{ truncated: boolean; event?: TimelineEventV3 }> {
@@ -230,11 +281,20 @@ export class TimelineEventStore {
     nowIso: string,
     dedupeMinutes = 120,
     observedInstantId?: string | null,
+    precondition?: ScenePrecondition,
   ): Promise<CommitResult> {
     const start = parseInstantMs(event.timestamp);
     const now = parseInstantMs(nowIso);
     const isDerived = mode === 'implicit' || mode === 'generated';
-    return this.mutate<CommitResult>(async () => {
+    return this.mutate<CommitResult>(async revision => {
+      // Recheck on every CAS retry. A plan from an older life or journey must
+      // never be re-applied against the state that replaced it.
+      if (precondition && precondition.revision !== revision) {
+        return { changes: [], result: { written: false, reason: 'newer_scene' } };
+      }
+      if (mode === 'observation' && (!precondition || !isEventActiveAt(event, now))) {
+        return { changes: [], result: { written: false, reason: 'invalid_observation' } };
+      }
       if (mode === 'initialize' || mode === 'rebuild') {
         const existing = await this.getEventById(event.event_id);
         if (existing) return { changes: [], result: { written: false, reason: 'duplicate_event_id', existing } };
@@ -256,9 +316,15 @@ export class TimelineEventStore {
       const changes = [inserted];
       const result: CommitResult = { written: true, event: inserted };
       const epochStartIso = mode === 'rebuild' ? new Date(start).toISOString() : undefined;
-      if (!isEventActiveAt(inserted, now)) return { changes, result, epochStartIso };
+      if (!isEventActiveAt(inserted, now)) {
+        if (mode === 'observation') return { changes: [], result: { written: false, reason: 'newer_scene' } };
+        return { changes, result, epochStartIso };
+      }
 
       const window = await this.listRecentWindow(nowIso);
+      if (mode === 'observation' && (window.activeInstant || window.activeMacro?.event_id !== event.parent_event_tag)) {
+        return { changes: [], result: { written: false, reason: 'newer_scene' } };
+      }
       if (isDerived && observedInstantId !== undefined && window.activeInstant &&
           window.activeInstant.event_id !== observedInstantId &&
           parseInstantMs(window.activeInstant.timestamp) >= start) {
@@ -276,6 +342,6 @@ export class TimelineEventStore {
         result.truncatedEventId ??= previous.event_id;
       }
       return { changes, result, epochStartIso };
-    });
+    }, precondition?.assertActive);
   }
 }

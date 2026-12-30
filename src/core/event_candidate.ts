@@ -32,6 +32,7 @@ interface EventInput {
   store: Pick<TimelineEventStore, 'listDayEvents'>;
   window?: RecentWindowSnapshot;
   facts?: SceneFacts;
+  statedAppearance?: boolean;
   relocation?: boolean;
   timestamp?: string;
   confidence?: number;
@@ -108,7 +109,10 @@ export async function prepareTimelineEvent(input: EventInput): Promise<EventGuar
   if (placeName && !place && source === 'explicit_transition') return { ok: false, issues: ['confirm_place_and_city'] };
   const location = placeName && !place ? '商场女装店内' : draft.location.trim();
   const action = placeName && !place ? '逛店' : draft.action.trim();
-  const activity = draft.activity_mode ?? 'unknown';
+  const activity = draft.activity_mode ?? (
+    /跑步|跑步机|健身训练|举铁|打球|做瑜伽|\b(?:running|jogging|workout|weightlifting)\b/i.test(action) ? 'exercise'
+      : /逛街|逛店|逛商场|逛服装店|试衣服|\bshopping\b/i.test(action) ? 'shopping' : 'unknown'
+  );
   const extra: Partial<Pick<TimelineEventV3, typeof optionalText[number]>> = {};
   for (const key of optionalText) {
     const text = draft[key]?.trim();
@@ -144,11 +148,12 @@ export async function prepareTimelineEvent(input: EventInput): Promise<EventGuar
   };
   return validateAndNormalizeEvent({
     candidate, previous, relocation: input.relocation, nowIso: anchor.now, persona, parentEvent: parent,
+    statedAppearance: input.statedAppearance,
     dayEvents: (await input.store.listDayEvents(candidate.local_date, timestamp)).map(verifiedEpisode),
     appearanceLogic: {
       transition: draft.appearance_transition ?? 'unknown',
       changeReason: draft.appearance_change_reason || '',
-      outfitMode: activity === 'exercise' ? 'sportswear'
+      outfitMode: activity === 'exercise' ? 'sportswear' : activity === 'sleep' ? 'sleepwear'
         : ['commute', 'shopping', 'errands'].includes(activity) ? 'casual_outing' : 'unknown',
     },
   });

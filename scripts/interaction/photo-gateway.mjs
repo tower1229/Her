@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { checkAtHome, checkDeliveryFailures, checkPurchase } from './photo-variations.mjs';
 import { checkJourney } from './journey-gateway.mjs';
+import { checkObservation } from './observe-gateway.mjs';
 import { runGatewayE2e } from '../gateway-probe.mjs';
 import { MAIN, PERSONA, TIMELINE } from './host.mjs';
 
@@ -36,7 +37,7 @@ export async function verifyPhotoGateway(settings, deviceIdentity, mode) {
     : linked
       ? [TIMELINE, STELLA, ...(paths[PERSONA] && mode !== 'duo' ? [PERSONA] : [])]
       : [STELLA];
-  if (mode === 'reversed') ids.reverse();
+  if (mode === 'reversed' || mode === 'observationReversed') ids.reverse();
   let dir, clock, workspace;
   const time = iso => fs.writeFileSync(clock, iso);
   const calls = () => {
@@ -54,6 +55,8 @@ export async function verifyPhotoGateway(settings, deviceIdentity, mode) {
       ].join('\n'));
       if (mode === 'linked') fs.appendFileSync(path.join(workspace, 'persona/PERSONA_PROFILE.md'),
         '\n## Appearance Tendencies\n- default_home_style: 浅灰家居服\n');
+      if (mode.startsWith('observation')) fs.appendFileSync(path.join(workspace, 'persona/PERSONA_PROFILE.md'),
+        '\n## Appearance Tendencies\n- default_home_style: 浅灰家居服\n- default_exercise_style: 蓝色速干上衣和黑色运动裤\n- default_outing_style: 白色衬衫和牛仔裤\n');
       fs.mkdirSync(path.join(workspace, 'assets'));
       fs.writeFileSync(path.join(workspace, 'assets/portrait.png'), png);
       fs.writeFileSync(path.join(workspace, 'IDENTITY.md'), '- Name: Iris\n- Avatar: assets/portrait.png\n');
@@ -75,14 +78,21 @@ export async function verifyPhotoGateway(settings, deviceIdentity, mode) {
       }
       if (linked) config.plugins.entries[TIMELINE] = { enabled: true, hooks: { allowPromptModification: true,
         allowConversationAccess: true }, config: { enableAsyncExtraction: true } };
-      if (ids.includes(PERSONA)) config.plugins.entries[PERSONA] = settings.entry ?? { enabled: true };
+      if (ids.includes(PERSONA)) {
+        // Each photo probe has fresh host state, without the installer's
+        // capability receipts. Interview checks use tri-suite's hook grants.
+        const entry = settings.entry ?? { enabled: true };
+        config.plugins.entries[PERSONA] = mode.startsWith('observation')
+          ? { ...entry, hooks: { ...entry.hooks, allowConversationAccess: true, allowPromptModification: true } }
+          : entry;
+      }
       config.skills = { entries: { [STELLA]: { enabled: false, config: { model: 'unused/legacy' } } } };
     },
     async verify({ sendChat, history, mockServer: mock, invoke }) {
-      const turn = async (text, ...actions) => {
+      const inSession = session => async (text, ...actions) => {
         const start = mock.requests.length;
         mock.actions.push(...actions);
-        const live = await sendChat(MAIN, text);
+        const live = await sendChat(session, text);
         const main = mock.requests.slice(start).filter(req => req.kind === 'main');
         assert.ok(main.length, 'Chat did not reach the mock with its normal tool set');
         if (hasStella) {
@@ -94,12 +104,20 @@ export async function verifyPhotoGateway(settings, deviceIdentity, mode) {
         assert.deepEqual(main.flatMap(r => r.toolCalls), actions.map(a => a.name));
         return live;
       };
+      const turn = inSession(MAIN);
       if (mode === 'timelineOnly') {
         await turn('我在家休息。', move({ city: '上海', location: '家中客厅', action: '休息',
           mode: 'interrupt', activityMode: 'domestic', appearance: '浅灰家居服' }));
         return { timelineOnly: true, stellaSelfieExposed: false };
       }
       const scene = async () => (await invoke(MAIN, 'timeline_resolve', { query: '现在', mode: 'read_only_fast' })).result.consumption.scene;
+      if (mode.startsWith('observation')) {
+        const session = 'agent:main:dashboard:' + crypto.randomUUID();
+        return checkObservation({ turn, scene, time, calls, mock, dir, cam, move, workspace, mode,
+          interview: ids.includes(PERSONA) ? {
+            begin: () => sendChat(session, '/persona init'), turn: inSession(session),
+          } : undefined });
+      }
       if (journey) {
         return checkJourney({ turn, scene, invoke, workspace, session: MAIN, time, calls, mock, jump: mode === 'jump' });
       }
@@ -156,7 +174,9 @@ export async function verifyPhotoGateway(settings, deviceIdentity, mode) {
         const current = await scene();
         assert.match(current.appearance, /橘色风衣/);
         const before = calls().length;
-        const denied = await turn('转场失败时不拍', move({ operation: 'travel', city: '虚构城' }), cam({ mode: 'mirror' }));
+        const denied = await turn('转场失败时不拍', move({ operation: 'travel', city: '虚构城' }),
+          move({ location: '前往商场的路上', action: '改用普通通勤出发', activityMode: 'commute' }),
+          cam({ mode: 'mirror' }));
         assert.equal(images(denied).length, 0);
         await failure(denied, /变更失败/);
         assert.equal(calls().length, before);

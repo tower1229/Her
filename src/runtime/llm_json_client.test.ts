@@ -66,6 +66,16 @@ describe('createLlmJsonClient (TC-07.2)', () => {
     expect(call.maxTokens).toBe(600);
   });
 
+  it('does not retry a failed single-shot observation', async () => {
+    const complete = jest.fn().mockResolvedValue({ text: '' });
+    const client = createLlmJsonClient({ complete });
+    await expect(client.completeJson({
+      systemPrompt: 'json only', userPrompt: '{}', purpose: 'timeline-v3-observe-current',
+      retryTransient: false, allowIsolatedFallback: false,
+    })).rejects.toThrow(/empty text/);
+    expect(complete).toHaveBeenCalledTimes(1);
+  });
+
   it('retries once on transient empty text / ECONNRESET transport failure and succeeds', async () => {
     const complete = jest.fn()
       .mockResolvedValueOnce({ text: '' })

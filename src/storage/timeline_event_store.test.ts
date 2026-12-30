@@ -25,6 +25,21 @@ function makeEvent(overrides: Partial<TimelineEventV3> = {}): TimelineEventV3 {
 }
 
 describe('TimelineEventStore on openKeyedStoreV2 (TC-04 & TC-05.4)', () => {
+  it('can reference an earlier observation only within its interval and the current persona', async () => {
+    const store = new TimelineEventStore(createInMemoryKeyedStoreV2());
+    const first = makeEvent({ event_id: 'first' });
+    const later = makeEvent({ event_id: 'later', timestamp: '2026-12-25T10:12:00+08:00' });
+    await store.commitScene(first, 'initialize', first.timestamp);
+    await store.commitScene(later, 'interrupt', later.timestamp);
+    const observed = '2026-12-25T10:11:00+08:00';
+    expect((await store.atObservation('first', observed, later.timestamp))?.event_id).toBe('first');
+    expect(await store.atObservation('first', later.timestamp, later.timestamp)).toBeUndefined();
+    expect(await store.atObservation('later', observed, later.timestamp)).toBeUndefined();
+    expect(await store.atObservation('later', '2026-12-25T10:14:00+08:00', later.timestamp)).toBeUndefined();
+    const rebuilt = makeEvent({ timestamp: '2026-12-25T10:15:00+08:00' });
+    await store.commitScene(rebuilt, 'rebuild', rebuilt.timestamp);
+    expect(await store.atObservation('first', observed, rebuilt.timestamp)).toBeUndefined();
+  });
   it('commits only one duplicate across independent clients racing on the same partition', async () => {
     const backend = createInMemoryKeyedStoreV2<TimelineEventV3>();
     const writes = await Promise.all(Array.from({ length: 8 }, (_, index) =>

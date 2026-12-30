@@ -92,6 +92,82 @@ function createMockPluginApi(workspaceDir: string, llmComplete: jest.Mock) {
 }
 
 describe('openclaw_plugin_runtime v3 (TC-07.5 / TC-12.1)', () => {
+  it('keeps a rejected trip from turning into an ordinary commute until the user confirms the city', async () => {
+    const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'her-trip-')));
+    try {
+      const llm = jest.fn();
+      const mock = createMockPluginApi(ws, llm);
+      registerTimelineV3Plugin(mock.api);
+      const ctx = { workspaceDir: ws, agentId: 'main', sessionKey: 'agent:main:main', runId: 'depart' };
+      const move = mock.tool('timeline_transition', ctx);
+      const start = { location: '健身房', action: '收拾东西' };
+      expect((await move.execute('start', start)).details.ok).toBe(true);
+      const before = JSON.parse((await mock.status(ctx)).text).active_instant;
+      const trip = { operation: 'go_shopping' };
+      expect((await move.execute('trip', trip)).details.ok).toBe(false);
+      const retry = mock.tool('timeline_transition', ctx);
+      for (const fallback of [
+        { location: '前往附近商场的路上', action: '出发去附近商场逛女装', activityMode: 'commute', city: '无锡' },
+        { directive: '现在就出发' }, { ...start, city: '无锡' },
+      ]) {
+        expect((await retry.execute('fallback', fallback)).details).toMatchObject({ ok: false, llm_calls: 0 });
+      }
+      expect(JSON.parse((await mock.status(ctx)).text).active_instant).toEqual(before);
+      const next = mock.tool('timeline_transition', { ...ctx, runId: 'confirmed' });
+      expect((await next.execute('city', { ...start, city: '无锡' })).details.ok).toBe(true);
+      expect((await next.execute('bad-place', { ...trip, placeName: '未知商场' })).details.ok).toBe(false);
+      expect((await next.execute('corrected', trip)).details).toMatchObject({
+        ok: true, transition: { journey: { phase: 'transit' }, estimated_duration_minutes: 30 },
+      });
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('grounds a direct question before answering and reuses the visible scene without extracting it twice', async () => {
+    jest.useFakeTimers({ now: Date.parse('2026-12-29T06:00:00Z') });
+    const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'her-observe-')));
+    try {
+      fs.mkdirSync(path.join(ws, 'persona'));
+      fs.writeFileSync(path.join(ws, 'persona/PERSONA_PROFILE.md'), require('../persona/fixtures/persona-profile-golden.json').markdown);
+      const llm = jest.fn(async () => ({ text: JSON.stringify({
+        action: 'generate_new_fact', request_type: 'now', generated_event: {
+          location: '阁楼工作室窗边', action: '画版型草图', activity_mode: 'work_or_study',
+          appearance: '米白针织衫', estimated_duration_minutes: 40,
+        },
+      }) }));
+      const mock = createMockPluginApi(ws, llm);
+      registerTimelineV3Plugin(mock.api);
+      const ctx = { workspaceDir: ws, trigger: 'user', agentId: 'main', sessionKey: 'agent:main:main',
+        runId: 'ask', memoryAudience: { kind: 'owner-private', agentId: 'main' }, assertMemoryAudienceCurrent: jest.fn() };
+      const prompt = mock.hook('before_prompt_build');
+      for (const text of ['你好', '你昨天在干嘛？', '想象你在画图', '我在健身房', '发张自拍', '你在哪家公司工作？']) {
+        await prompt({ prompt: text }, { ...ctx, runId: text });
+      }
+      await prompt({ prompt: '你在干嘛？', currentUserMessage: '', messages: [{ role: 'user', content: '你在哪？' }] }, ctx);
+      for (const other of [{ trigger: 'cron' }, { hookInvocation: { cacheOnly: true } }, { readOnly: true },
+        { memoryAudience: undefined }, { sessionKey: 'agent:main:group:x' }, { inputProvenance: { kind: 'internal_system' } }]) {
+        await prompt({ prompt: '你在干嘛？' }, { ...ctx, runId: 'denied', ...other });
+      }
+      expect(llm).not.toHaveBeenCalled();
+      const result = await prompt({ prompt: '你现在在干嘛？' }, ctx);
+      expect(result).toMatchObject({ prependContext: expect.stringContaining('activity=画版型草图') });
+      expect(llm).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(llm.mock.calls[0])).toContain('独立服装打版师');
+      expect(JSON.stringify(llm.mock.calls[0])).toContain('winter');
+      const first = JSON.parse((await mock.status(ctx)).text).active_instant;
+      await mock.hook('agent_end')({ success: true, messages: [
+        { role: 'user', content: '你现在在干嘛？' }, { role: 'assistant', content: '我在阁楼工作室窗边画版型草图。' },
+      ] }, ctx);
+      const later = await prompt({ prompt: '穿了什么呀？' }, { ...ctx, runId: 'later' });
+      expect(later).toMatchObject({ prependContext: expect.stringContaining('event_id=' + first.event_id) });
+      expect(llm).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
   it('isolates agent and workspace across tools, prompts, commands, corpus and lifecycle writes', async () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'her-rt-scope-'));
     try {
@@ -294,10 +370,13 @@ describe('openclaw_plugin_runtime v3 (TC-07.5 / TC-12.1)', () => {
       expect((await resolve.execute('3', { query: '现在' })).details.ok).toBe(true);
       expect(complete).not.toHaveBeenCalled();
       expect(lookup).toHaveBeenCalledTimes(3);
-      const cold = await resolve.execute('4', { query: '去年去了哪里', trace: true });
+      const history = await resolve.execute('history', { query: '去年去了哪里', trace: true });
+      expect(history.details).toMatchObject({ resolution_summary: { llm_calls: 1, writes_attempted: 0 } });
+      expect(complete.mock.calls.map(([p]) => p.purpose)).toEqual(['timeline-v3-resolve']);
+      const cold = await resolve.execute('4', { query: '午后', trace: true });
       expect(cold.details).toMatchObject({ resolution_summary: { llm_calls: 2 }, trace: { llm_calls: 2 } });
       lookup.mockClear();
-      const warm = await resolve.execute('5', { query: '去年去了哪里' });
+      const warm = await resolve.execute('5', { query: '午后' });
       expect(lookup).toHaveBeenCalledTimes(1);
       expect(warm.details).toMatchObject({ resolution_summary: { llm_calls: 1 } });
       expect(complete.mock.calls.filter(([p]) => p.purpose === 'timeline-legacy-persona-extract')).toHaveLength(1);
@@ -485,6 +564,33 @@ describe('openclaw_plugin_runtime v3 (TC-07.5 / TC-12.1)', () => {
       registerTimelineV3Plugin(disabledMock.api);
       expect(await disabledMock.hook('before_prompt_build')({ prompt: '你在干嘛', messages: [] }, { workspaceDir: ws })).toBeUndefined();
     } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('honors a slash-command interview only for that run and skips background extraction', async () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'her-command-interview-'));
+    const key = Symbol.for('openclaw.ecosystem.persona-interview-runs.v1');
+    const host = globalThis as Record<symbol, unknown>;
+    const saved = host[key];
+    try {
+      const complete = jest.fn(async () => ({ text: '{"has_new_event":false}' }));
+      const mock = createMockPluginApi(ws, complete);
+      mock.api.pluginConfig = { enableAsyncExtraction: true };
+      registerTimelineV3Plugin(mock.api);
+      const ctx = { runId: 'command', workspaceDir: ws, agentId: 'main', sessionKey: 'agent:main:main' };
+      const question = { prompt: '你现在在干嘛？', messages: [] };
+      host[key] = new Set([ctx.runId]);
+      const build = mock.hook('before_prompt_build');
+      expect(await build(question, ctx)).toBeUndefined();
+      await mock.hook('agent_end')({ success: true, messages: [
+        { role: 'user', content: '你现在在干嘛？' }, { role: 'assistant', content: '正在访谈' },
+      ] }, ctx);
+      expect(complete).not.toHaveBeenCalled();
+      expect(await build(question, { ...ctx, runId: 'unrelated' })).toBeDefined();
+    } finally {
+      if (saved === undefined) delete host[key];
+      else host[key] = saved;
       fs.rmSync(ws, { recursive: true, force: true });
     }
   });

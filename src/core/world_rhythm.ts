@@ -1,6 +1,9 @@
 import { getHoliday } from '../lib/holidays';
 import { resolveCountryCodeFromPersona, resolveHemisphereFromPersona } from '../lib/country';
-import { formatDate, parseClockToMinutes, parseTimestampParts, type TimestampParts, dayOfWeek } from '../lib/time-utils';
+import { formatDate, formatTimestampInTimeZone, parseClockToMinutes, parseTimestampParts, type TimestampParts, dayOfWeek } from '../lib/time-utils';
+import { resolveHome } from '../geography';
+import type { TimelineEventV3 } from '../lib/types';
+import { eventCity } from './scene_city';
 import type { ActivityMode } from '../lib/timeline_semantics';
 import type { PersonaContractV1 } from '../persona/persona_contract';
 
@@ -42,6 +45,8 @@ export interface WorldRhythmSlot {
   timestamp_hint: string;
   calendar_date: string;
   season: 'spring' | 'summer' | 'autumn' | 'winter';
+  time_of_day: 'morning' | 'afternoon' | 'evening' | 'night';
+  daylight_phase: 'daylight' | 'dusk' | 'dark';
   weekday: boolean;
   holiday_key: string | null;
   day_kind: 'workday' | 'weekend' | 'holiday';
@@ -186,15 +191,44 @@ function classifyDateKind(
   };
 }
 
+// A local, seasonal estimate for continuity, not a weather or sunrise report.
+// A character can be up in the morning before there is light outside.
+function timeAndLight(hour: number, season?: WorldRhythmSlot['season']): Pick<WorldRhythmSlot, 'time_of_day' | 'daylight_phase'> {
+  const lightFrom = season === 'winter' ? 7 : season === 'summer' ? 5 : 6;
+  const darkFrom = season === 'winter' ? 18 : season === 'summer' ? 20 : 19;
+  const duskFrom = season === 'summer' ? 18 : 17;
+  return {
+    time_of_day: hour < 5 || hour >= darkFrom ? 'night' : hour < 12 ? 'morning' : hour < 17 ? 'afternoon' : 'evening',
+    daylight_phase: hour < lightFrom || hour >= darkFrom ? 'dark' : hour >= duskFrom ? 'dusk' : 'daylight',
+  };
+}
+
+export function inferTimeOfDay(timestamp: string, season?: WorldRhythmSlot['season']) {
+  return timeAndLight(parseTimestampParts(timestamp)?.hour ?? 12, season).time_of_day;
+}
+
+export function sceneRhythm(
+  anchor: { now: string; timezone: string },
+  event?: TimelineEventV3 | null,
+  identity?: PersonaContractV1['identity'],
+) {
+  const city = event ? eventCity(event) : identity && resolveHome(identity);
+  const zone = city?.timezone ?? event?.timezone ?? anchor.timezone;
+  const local = formatTimestampInTimeZone(new Date(anchor.now), zone);
+  return buildWorldRhythmSlot(local.now, city?.country_code ?? (!event ? identity?.home_country : undefined), zone, city?.latitude);
+}
+
 export function buildWorldRhythmSlot(
   timestamp: string,
   homeCountry?: string,
   homeTimezone?: string,
+  latitude?: number,
 ): WorldRhythmSlot | null {
   const parts = parseTimestampParts(timestamp);
   if (!parts) return null;
   const calendarDate = formatDate(parts);
-  const hemisphere = resolveHemisphereFromPersona(homeCountry, homeTimezone, parts.offset);
+  const hemisphere = latitude === undefined ? resolveHemisphereFromPersona(homeCountry, homeTimezone, parts.offset)
+    : latitude < 0 ? 'southern' : 'northern';
   const season = inferSeason(parts.month, hemisphere);
   const dateKind = classifyDateKind(parts, homeCountry);
   const timeBand = inferTimeBand(parts.hour);
@@ -205,6 +239,7 @@ export function buildWorldRhythmSlot(
     timestamp_hint: timestamp,
     calendar_date: calendarDate,
     season,
+    ...timeAndLight(parts.hour, season),
     weekday: dateKind.weekday,
     holiday_key: dateKind.holiday_key,
     day_kind: dateKind.day_kind,
@@ -289,6 +324,15 @@ function isWithinRhythmWindow(current: number, constraint: RhythmWindow): boolea
     if (start === null || end === null) return false;
     return start <= end ? current >= start && current <= end : current >= start || current <= end;
   });
+}
+
+// Only a missing scene is suppressed during sleep. Never erase a recorded night shift.
+export function isSleepGap(timestamp: string, constraints?: WorldRhythmConstraints): boolean {
+  const parts = parseTimestampParts(timestamp);
+  if (!parts) return true;
+  const minutes = parts.hour * 60 + parts.minute;
+  if (constraints?.sleep) return isWithinRhythmWindow(minutes, constraints.sleep);
+  return parts.hour < 5 && !(constraints?.work_or_study && isWithinRhythmWindow(minutes, constraints.work_or_study));
 }
 
 export function validateGeneratedWorldRhythm(

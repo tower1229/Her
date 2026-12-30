@@ -43,7 +43,7 @@ openclaw plugins list
 
 ## 启用原生自拍
 
-默认关闭。联动版内含 Stella 的拍照模块。每次请求只从当前 Agent 的私聊取景并返回一张图片。安装前查看插件申请的会话读取能力，接受后才可以在普通对话中推进旅程。已明确禁止读取或提示修改的配置继续生效。
+需要拍照时，单独安装并启用 [Stella Selfie](https://github.com/tower1229/Stella-Selfie)。只有 `stella-selfie` 注册 `stella_selfie`。当两个插件在同一进程内共享注册表，且 Agent 和工作区匹配时，Stella 自动发现 Her 的 [SceneProvider v2，兼容 v1 只读接口](tri-component-contract-v2.md#视觉工具如何接入)。仅安装 Her 也能维护时间线。
 
 在现有配置中合并所需字段。保留其他插件、模型和工具授权。以下只列出相关部分。
 
@@ -51,20 +51,22 @@ openclaw plugins list
 {
   "plugins": {
     "entries": {
-      "stella-timeline-plugin": {
+      "stella-timeline-plugin": { "enabled": true },
+      "stella-selfie": {
         "enabled": true,
-        "config": { "selfie": { "enabled": true } }
+        "config": { "AvatarMaxRefs": 1 }
       }
     }
-  },
-  "skills": { "entries": { "stella-selfie": { "enabled": false } } }
+  }
 }
 ```
 
-1. 使用支持参考图编辑的宿主模型，认证保留在 OpenClaw 中。`selfie.model` 优先于 `agents.defaults.mediaModels.image.primary`。相机只读当前启用入口的配置。
+**从旧版迁移时先备份配置。** 将原 Her `config.selfie` 中的模型和头像选项移到 `plugins.entries.stella-selfie.config`，去掉旧子项及 Stella 的 `standalone` 开关。Her 的 doctor 会提示旧键，setup 会移除旧配置，不会代为迁移。旧 Skill 配置不再生效。
+
+1. 使用支持参考图编辑的宿主模型，认证保留在 OpenClaw 中。`plugins.entries.stella-selfie.config.model` 优先于 `agents.defaults.mediaModels.image.primary`。
 2. 在工作区的 `IDENTITY.md` 设置 `- Avatar: assets/portrait.jpg`，换成已获授权的本地文件。默认使用一张参考图。可按需设置 `AvatarMaxRefs`、`AvatarBlendEnabled`、`AvatarAllowedRoots`。参考图和画面描述会发给所选图片提供方，可能收费。
-3. 使用受限工具配置时，在目标 Agent 的 `tools.alsoAllow` 追加 `timeline_resolve`、`timeline_transition`、`stella_selfie`。如果还安装了独立插件，将 `plugins.entries.stella-selfie.config.standalone` 设为 `false`。保持脚本授权规则不变，重启网关。
-4. 用测试私聊核对一次现场和回图。问候授权与自拍分开。开启相机不会自动发图。缺少头像或场景时应说明原因。参见[行程和回图约定](tri-component-contract-v2.md#行程和取景)。
+3. 按现有权限策略检查目标 Agent 能否使用 `timeline_resolve`、`timeline_transition` 和唯一的 `stella_selfie`，按宿主提示重启网关。无需开放脚本执行权限。
+4. 在获准的本人私聊中用 `/timeline` 核对已有活动，再请求当前照片。没有匹配的提供者时，仅能指定 `setting` 拍创作照。使用 v2 时，可直接以“发张自拍”开场。Stella 先预检参考图，Her 再复用现场或尝试按档案补全。遇到 v1 空窗或 v2 无可用场景时停止拍摄。问候授权与自拍分开，安装相机不会自动发图。
 
 ## 怎样确认已经生效
 

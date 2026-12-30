@@ -16,6 +16,8 @@ const { values } = parseArgs({ options: {
   'old-persona': { type: 'string' }, 'old-timeline': { type: 'string' },
   samples: { type: 'string' }, gateway: { type: 'boolean' },
   selfie: { type: 'string' },
+  'observation-only': { type: 'boolean' },
+  'photo-only': { type: 'boolean' },
 } });
 const hostRoot = path.resolve(process.env.OPENCLAW_PACKAGE_ROOT || path.join(repoRoot, 'node_modules/openclaw'));
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -177,8 +179,12 @@ async function run(mode, paths) {
   const result = json(path.join(dir, 'result.json'));
   if (result.prompts) probe('--restart');
   if (gateway && mode === 'selfie') {
-    for (const variant of ['linked', 'reversed', 'duo', 'standalone', 'timelineOnly', 'journey', 'jump']) {
-      await verifyPhotoGateway({ ...settings, entry: installed.entry }, device, variant);
+    const cases = ['observation', 'observationReversed'];
+    if (!values['observation-only']) cases.push('linked', 'reversed', 'duo', 'standalone', 'timelineOnly', 'journey', 'jump');
+    for (const variant of cases) {
+      const evidence = await verifyPhotoGateway({ ...settings, entry: installed.entry }, device, variant);
+      console.log(JSON.stringify({ passed: variant, gateway: true,
+        ...(variant.startsWith('observation') && { evidence }) }));
     }
   }
   const chatModes = !gateway ? [] : mode === 'selfie' ? [] : mode === 'both' ? ['request', 'default', 'disabled'] : ['default'];
@@ -188,9 +194,12 @@ async function run(mode, paths) {
   return result;
 }
 
-try {
-  console.log(JSON.stringify({ host, node: process.version }));
-  const current = install('candidate', values.persona, values.timeline, values.selfie);
+async function suite(current) {
+  if (values['observation-only'] || values['photo-only']) {
+    assert.ok(values.gateway && values.selfie, 'Photo checks require --gateway and --selfie');
+    assert.ok(!(values['observation-only'] && values['photo-only']), 'Choose one scope for photo checks');
+    return run('selfie', current);
+  }
   const p = { [PERSONA]: current[PERSONA] };
   const h = { [TIMELINE]: current[TIMELINE] };
   await run('skip', p);
@@ -212,6 +221,11 @@ try {
   assert.equal(samples.length, 132);
   if (values.samples) fs.writeFileSync(values.samples, JSON.stringify(samples), { mode: 0o600, flag: 'wx' });
   console.log(JSON.stringify({ equalContributions: true, samples: samples.length, rollback: !!values['old-persona'] }));
+}
+
+try {
+  console.log(JSON.stringify({ host, node: process.version }));
+  await suite(install('candidate', values.persona, values.timeline, values.selfie));
 } finally {
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }

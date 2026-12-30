@@ -1,6 +1,6 @@
 # Her 测试与验收
 
-[文档首页](README.md) · [接收偏好接入指南](protocols/interaction-preferences/v1/guide.zh-CN.md) · [双包联调](interaction-acceptance.md)
+[文档首页](README.md) · [接收偏好接入指南](protocols/interaction-preferences/v1/guide.zh-CN.md) · [三插件联调](interaction-acceptance.md)
 
 ## 选择验证范围
 
@@ -71,6 +71,9 @@ npm audit
 | 测试文件 | 覆盖验收项 |
 |---|---|
 | `src/core/world_rhythm.test.ts` | 深夜睡眠/健身/逛街拦截、用餐窗、工作日/周末/节假日、南北半球季节翻转、自定义作息 |
+| `src/runtime/current_scene.test.ts`、`src/core/observation_intent.test.ts` | 本人当下问题、首句自拍、有效期、取消和超时、并发观察、重建及转场 |
+| `src/runtime/scene_provider_bridge.test.ts` | v1 和 v2 共享单次调用凭证。拒绝错配与重放，v1 不能补写 |
+| `src/tools/life_scene.test.ts`、`src/core/world_rhythm.test.ts` | 活动换装、冬季出门、试穿归还、南北半球与当地时间。分别设置 `TZ=UTC` 和 `TZ=Asia/Shanghai` 运行 `npm run test:unit` |
 | `src/core/consumption_view.test.ts` | `Stella-Selfie` `selfie_ready` 与持久化视觉字段（光线/构图/道具/宏观阶段）、空窗遗忘语义 |
 | `src/core/event_guard_and_prompt.test.ts` | 宏观事件防递归、场景多样性、静态/动态 Prompt 注入（`[TIMELINE_ACTIVE_SCENE]`）、对话粘性 |
 | `src/storage/timeline_event_store.test.ts` | `openKeyedStoreV2` 范围查询、未来事件防御、7 天跨日宏观回溯、秒级截断与去重 |

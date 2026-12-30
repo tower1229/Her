@@ -1,12 +1,14 @@
 import { prepareTimelineEvent, type TimelineAnchor } from '../core/event_candidate';
-import { buildWorldRhythmSlot } from '../core/world_rhythm';
+import { sceneRhythm } from '../core/world_rhythm';
+import { latestScene } from '../core/life_scene';
+import { isCurrentStateQuery, isReadOnlyQuery } from '../core/observation_intent';
 import type { TimelineEventV3 } from '../lib/types';
 import { timestampMillis } from '../lib/timeline-time';
 import type { PersonaContractV1 } from '../persona/persona_contract';
 import { measureLlmCalls, type LlmJsonClient } from '../runtime/llm_json_client';
-import type { RecentWindowSnapshot, TimelineEventStore } from '../storage/timeline_event_store';
+import { isEventActiveAt, type RecentWindowSnapshot, type TimelineEventStore } from '../storage/timeline_event_store';
 import {
-  collectCandidates, describeCandidate, isCurrentStateQuery, RESOLVE_SYSTEM_PROMPT,
+  collectCandidates, describeCandidate, RESOLVE_SYSTEM_PROMPT,
   rankHistory, searchHistoricalCandidates, type LlmResolveDecision,
 } from './timeline_resolution_policy';
 import { invalidResolution, resolutionOutput, type Resolution, type ResolutionOutputOptions, type TimelineResolveOutput } from './timeline_resolution_output';
@@ -37,11 +39,13 @@ export interface TimelineResolveDependencies {
 }
 
 interface ModelContext {
+  revision: number;
   query: string;
   mode: TimelineResolveMode;
   anchor: TimelineAnchor;
   persona: PersonaContractV1;
   constrain: boolean;
+  previous?: TimelineEventV3;
   candidates: TimelineEventV3[];
 }
 
@@ -53,7 +57,7 @@ async function requestDecision(llm: LlmJsonClient, deps: TimelineResolveDependen
     systemPrompt: RESOLVE_SYSTEM_PROMPT,
     userPrompt: JSON.stringify({
       query, mode, anchor,
-      world_rhythm: buildWorldRhythmSlot(anchor.now, persona.identity.home_country, persona.identity.home_timezone),
+      world_rhythm: sceneRhythm(anchor, context.previous, persona.identity),
       persona: constrain ? persona : undefined,
       candidate_events: candidates.map(event => describeCandidate(event, nowMs)),
     }),
@@ -69,9 +73,11 @@ async function applyDecision(
 ): Promise<Resolution> {
   const { mode, anchor, persona, candidates } = context;
   const empty = { mode: 'empty_window' } as const;
+  const now = isCurrentStateQuery(context.query) || decision.request_type === 'now';
+  const valid = (event: TimelineEventV3) => !now || isEventActiveAt(event, timestampMillis(anchor.now));
   if (decision.action === 'reuse_existing_fact') {
     const event = candidates.find(candidate => candidate.event_id === decision.selected_event_id);
-    return event ? { mode: 'read_only_hit', event } : empty;
+    return event && valid(event) && context.revision === await store.readRevision() ? { mode: 'read_only_hit', event } : empty;
   }
   const draft = decision.generated_event;
   if (mode !== 'allow_generate' || decision.action !== 'generate_new_fact' || !draft) return empty;
@@ -83,14 +89,14 @@ async function applyDecision(
     timestamp: draft.timestamp, confidence: draft.confidence, internalMonologue: draft.internal_monologue,
     parent, phase: draft.parent_event_phase, progress: draft.parent_event_progress,
   });
-  if (!guard.ok || !guard.event) return empty;
+  if (!guard.ok || !guard.event || !valid(guard.event)) return empty;
 
   writes.attempted = true;
   const result = await store.commitScene(
-    guard.event, 'generated', anchor.now, 120, window.activeInstant?.event_id ?? null,
+    guard.event, 'generated', anchor.now, 120, window.activeInstant?.event_id ?? null, { revision: context.revision },
   );
-  if (result.written && result.event) return { mode: 'generated_new', event: result.event };
-  return result.existing ? { mode: 'already_present', event: result.existing } : empty;
+  if (result.written && result.event && valid(result.event)) return { mode: 'generated_new', event: result.event };
+  return result.existing && valid(result.existing) ? { mode: 'already_present', event: result.existing } : empty;
 }
 
 function describeResolution(result: Resolution, decision: LlmResolveDecision): string {
@@ -123,6 +129,7 @@ export async function timelineResolve(
   let anchor: TimelineAnchor | undefined;
   try {
     anchor = await deps.currentTime();
+    const revision = await deps.store.readRevision();
     const window = await deps.store.listRecentWindow(anchor.now, deps.lookbackHours ?? 72, 7, deps.macroThresholdMinutes);
     if (mode === 'read_only' && deps.photoHistory) {
       const fitting = /试穿|试衣|试了|try(?:ing)? on|tried on/i.test(query);
@@ -139,7 +146,8 @@ export async function timelineResolve(
         anchor, preset: 'past_point', note: 'Historical photo lookup.',
       }, options);
     }
-    if (mode === 'read_only_fast' || (isCurrentStateQuery(query) && window.activeInstant)) {
+    const current = isCurrentStateQuery(query);
+    if (mode === 'read_only_fast' || (current && (window.activeInstant || mode === 'read_only' || !llm))) {
       const event = window.activeInstant ?? window.activeMacro;
       return resolutionOutput(event ? { mode: 'read_only_fast_hit', event } : { mode: 'empty_window' }, {
         anchor, preset: 'now', fast: true,
@@ -159,14 +167,19 @@ export async function timelineResolve(
 
     // A history lookup may rank existing events, but must not ask a utility
     // model to reconstruct today's persona or populate a legacy profile cache.
-    const writable = mode === 'allow_generate';
+    const readOnlyQuery = isReadOnlyQuery(query);
+    const writable = mode === 'allow_generate' && !readOnlyQuery;
     const { contract: persona, should_constrain_generation } = await deps.personaContext(writable);
     const constrain = writable && should_constrain_generation;
     const candidates = await collectCandidates(deps.store, window.activeEvents, matches, anchor.now);
-    const context = { query, mode, anchor, persona, constrain, candidates };
+    const context: ModelContext = { query, mode: writable ? mode : 'read_only', anchor, persona, constrain, candidates,
+      revision, previous: latestScene(window) };
     const decision = await requestDecision(llm, deps, context);
-    const preset = decision.request_type === undefined ? 'now' : decision.request_type;
-    if (!['now', 'past_range', 'past_point'].includes(preset)) return degradedResolution(anchor, options);
+    const preset = decision.request_type === undefined ? (current ? 'now' : 'past_point') : decision.request_type;
+    if (!['now', 'past_range', 'past_point'].includes(preset) || (current && preset !== 'now') ||
+        (readOnlyQuery && preset === 'now')) {
+      return degradedResolution(anchor, options);
+    }
     const result = await applyDecision(decision, context, window, deps.store, options);
     return resolutionOutput(result, {
       anchor, decision, preset, note: describeResolution(result, decision),

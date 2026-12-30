@@ -18,11 +18,17 @@ async function reply(body) {
   const cleanUserText = userText(messages.slice(turnStart)).replace(/\[TIMELINE_V3_CONTEXT\][\s\S]*?\[\/TIMELINE_V3_CONTEXT\]/g, '').trim();
   const isResolver = sys.includes('Timeline v3 unified temporal resolver');
   const isExtractor = sys.includes('background Timeline v3 lived-fact extractor');
+  const isObservation = sys.includes('Determine just one ordinary activity');
 
   let content = '现在在家中书房看书。';
   let toolCalls = null;
   const early = { city: '京都', location: '街边', action: '已经到了京都街边', activity_mode: 'transition' };
-  if (isResolver) {
+  if (isObservation) {
+    content = JSON.stringify({ request_type: 'now', action: 'generate_new_fact', generated_event: {
+      location: '工作室窗边', action: '画版型草图', activity_mode: 'work_or_study', appearance: '浅灰针织衫和蓝色牛仔裤',
+      location_props: ['草图', '铅笔'], estimated_duration_minutes: 20,
+    } });
+  } else if (isResolver) {
     content = JSON.stringify({ request_type: 'now', action: 'generate_new_fact', generated_event: early });
   } else if (isExtractor && rawUserText.includes('已经到了京都街边')) {
     content = JSON.stringify({ has_new_event: true, event: early });
@@ -75,7 +81,7 @@ async function reply(body) {
   return {
     content, toolCalls,
     request: {
-      kind: isExtractor ? 'extractor' : isResolver ? 'resolve' : 'main',
+      kind: isObservation ? 'observation' : isExtractor ? 'extractor' : isResolver ? 'resolve' : 'main',
       systemText: sys,
       rawUserText,
       turnUserText: userText(messages.slice(turnStart)),
@@ -127,6 +133,13 @@ export async function startMockOpenAiServer() {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const response = await reply(body);
       const available = body.tools?.map(t => t.function?.name ?? t.name) ?? [];
+      // Opening a Dashboard chat can ask for a title alongside the user turn.
+      if (response.request.kind === 'main' && !available.length &&
+          response.request.systemText.startsWith('Generate a concise session title') &&
+          response.request.rawUserText.includes('"conversationLabelSource"')) {
+        response.request.kind = 'title';
+        response.content = '今日会话';
+      }
       // During long WebChat runs the host can also run a memory-only turn.
       // It must not consume the next scripted action for the user's chat.
       if (response.request.kind === 'main' && available.length === 2 && available.includes('read') && available.includes('write')) {

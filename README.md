@@ -8,7 +8,7 @@
 
 To answer, an agent needs to know when the walk started, how long it was meant to last and whether anything changed. Her keeps a timeline across conversations. The agent can pick up a scene where it left off and keep those details in the background when you ask for help with code.
 
-With Zhuang-Yan and Stella-Selfie, Her checks [city identity and timezone](assets/cities.md) and supplies an event's outfit, light and macro phase. Photos can reuse current and historical scenes through read-only lookups. Missing travel locations stay unknown. See the [integration contract](docs/tri-component-contract-v2.md).
+With Zhuang-Yan and Stella-Selfie, Her checks [city identity and timezone](assets/cities.md) and supplies an event's outfit, light and macro phase. A first message such as “Send me a selfie” can establish a scene. After checking the avatar, Stella asks Her to reuse an active event or fill a gap from the persona, local time and recent history. Follow-up answers share that event. Historical shots remain read-only. Missing travel locations stay unknown. See the [integration contract](docs/tri-component-contract-v2.md).
 
 [Enable the native camera](docs/install.md#启用原生自拍) for a private photo in the current chat. Go shopping, wait for arrival, try on a coat and take a mirror selfie. After leaving the shop, a front-camera shot follows the new scene. Recalling the fitting leaves the current location unchanged.
 
@@ -55,7 +55,7 @@ You, a third-party settings app or [Zhuang-Yan](https://github.com/tower1229/Zhu
 
 ## With Zhuang-Yan
 
-- **Initialization** supplies a stable [persona profile](docs/PERSONA_PROFILE.md). A successful initialization or rebuild can seed the first scene. Interview turns skip background extraction.
+- **Initialization** supplies a stable [persona profile](docs/PERSONA_PROFILE.md). A successful initialization or rebuild can seed the first scene. Interview turns skip current-scene generation and background extraction. Slash-command interviews require the run marker from the updated persona plugin.
 - **Conversation** uses up to five preferences in the owner's private chat through Zhuang-Yan. Her contributes timeline context and uses just three preferences for authorized greetings.
 - **Long-term changes** such as a confirmed move can travel in one of six restricted patches. Zhuang-Yan validates changes to the managed profile. Editing SOUL or MEMORY does not synchronize PROFILE.
 
