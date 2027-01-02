@@ -1,6 +1,5 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { execFileSync } from 'child_process';
 import {
   TIMELINE_PLUGIN_DESCRIPTION,
   TIMELINE_PLUGIN_ID,
@@ -25,6 +24,8 @@ describe('manifest, metadata, package files, and setup configSchema contract', (
     expect(manifest.version).toBe(TIMELINE_PLUGIN_VERSION);
 
     expect(manifest.contracts?.conversationAccess).toEqual(['read']);
+    expect(Object.keys(manifest.toolMetadata)).toEqual([...TIMELINE_TOOL_NAMES]);
+    for (const name of TIMELINE_TOOL_NAMES) expect(manifest.toolMetadata[name].profiles).toEqual(['coding', 'full']);
     expect(manifest.contracts?.tools).toEqual([...TIMELINE_TOOL_NAMES]);
     expect(manifest.skills).toEqual([...TIMELINE_SKILL_PATHS]);
     for (const skillPath of TIMELINE_SKILL_PATHS) {
@@ -42,37 +43,14 @@ describe('manifest, metadata, package files, and setup configSchema contract', (
     }
   });
 
-  it('aligns setup-openclaw-workspace.mjs allowed config keys with openclaw.plugin.json configSchema', () => {
-    const schemaTopKeys = Object.keys(manifest.configSchema.properties).sort();
-    const schemaGreetingKeys = Object.keys(manifest.configSchema.properties.proactiveGreeting.properties).sort();
-
-    const sampleTop: Record<string, unknown> = { __unknownTopKey__: true };
-    for (const k of schemaTopKeys) {
-      if (k === 'proactiveGreeting') continue;
-      const rule = manifest.configSchema.properties[k];
-      sampleTop[k] = rule.default ?? (k === 'traceLogPath' ? '/tmp/trace.log' : 'memory');
+  it('has no scheduled sender or life controls', () => {
+    expect(manifest.configSchema.properties.personaSource.default).toBe('profile');
+    for (const key of ['lifeAgents', 'enablePromptTimelineContext', 'allowPersonaInPrompt', 'allowLegacyImport']) {
+      expect(manifest.configSchema.properties[key].deprecated).toBe(true);
+      expect(manifest.configSchema.properties[key].default).toBeUndefined();
     }
-    const sampleGreeting: Record<string, unknown> = { __unknownGreetingKey__: true };
-    for (const k of schemaGreetingKeys) {
-      const rule = manifest.configSchema.properties.proactiveGreeting.properties[k];
-      sampleGreeting[k] = rule.default ?? (k === 'agentId' ? 'main' : 'Asia/Shanghai');
-    }
-    sampleTop.proactiveGreeting = sampleGreeting;
-
-    const script = [
-      `import { patchOpenClawConfigV3 } from ${JSON.stringify(`file://${path.join(repoRoot, 'scripts/setup-openclaw-workspace.mjs').replace(/\\/g, '/')}`)};`,
-      `const out = patchOpenClawConfigV3({ plugins: { entries: { ${JSON.stringify(TIMELINE_PLUGIN_ID)}: { enabled: true, config: ${JSON.stringify(sampleTop)} } } } });`,
-      `console.log(JSON.stringify(out.plugins.entries[${JSON.stringify(TIMELINE_PLUGIN_ID)}].config));`,
-    ].join('\n');
-
-    const patchedConfig = JSON.parse(
-      execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' }),
-    );
-    expect(Object.keys(patchedConfig).sort()).toEqual(schemaTopKeys);
-    expect(patchedConfig.legacyEngagementRoot).toBe('memory');
-    expect(patchedConfig.proactiveGreeting.enabled).toBe(false);
-    expect(Object.keys(patchedConfig.proactiveGreeting).sort()).toEqual(schemaGreetingKeys);
-    expect(patchedConfig.__unknownTopKey__).toBeUndefined();
-    expect(patchedConfig.proactiveGreeting.__unknownGreetingKey__).toBeUndefined();
+    expect(manifest.configSchema.properties.proactiveGreeting.deprecated).toBe(true);
+    expect(manifest.configSchema.properties.enableAsyncExtraction.deprecated).toBe(true);
+    expect(pkg.files.join(' ')).not.toMatch(/engagement|proactive/);
   });
 });

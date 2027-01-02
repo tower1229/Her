@@ -60,17 +60,16 @@ describe('persona_contract_validator', () => {
     expect(result.issues).toEqual([]);
   });
 
-  it('rejects temporal phrasing in stable persona fields', () => {
+  it('accepts unrestricted text without inferring events', () => {
     const contract = normalizeCandidatePersonaContract({
       identity: { home_city: 'Shanghai' },
       memory: {
-        long_term_preferences: ['she is currently at home'],
+        long_term_preferences: ['总是读《今天》', 'never forget', 'always learning', '昨天的故事', '绝不代签'],
       },
     });
 
     const result = validatePersonaContract(contract);
-    expect(result.ok).toBe(false);
-    expect(result.issues.join(' ')).toContain('temporal wording');
+    expect(result).toEqual({ ok: true, issues: [] });
   });
 
   it('rejects extractor payloads with missing schema_version or unknown fields', () => {
@@ -116,7 +115,7 @@ describe('persona_contract_validator', () => {
     const payload = {
       schema_version: '1.0',
       identity: { occupation_style: 'Independent editor' },
-      soul: { aesthetic_bias: 'warm film photography', closeness_preference: 'proactive' },
+      soul: { aesthetic_bias: 'warm film photography' },
       appearance: { appearance_priority: 'comfort-first minimal layers' },
     };
     expect(validateCandidatePersonaContractPayload(payload).ok).toBe(true);
@@ -124,7 +123,7 @@ describe('persona_contract_validator', () => {
     const normalized = normalizeCandidatePersonaContract(payload);
     expect(normalized.identity.occupation_style).toBe('Independent editor');
     expect(normalized.soul.aesthetic_bias).toBe('warm film photography');
-    expect(normalized.soul.closeness_preference).toBe('proactive');
+    expect(normalized.soul).not.toHaveProperty('closeness_preference');
     expect(normalized.appearance.appearance_priority).toBe('comfort-first minimal layers');
     expect(validatePersonaContract(normalized).ok).toBe(true);
     expect(hasPersonaConstraints(normalized)).toBe(true);

@@ -61,16 +61,11 @@ describe('published workspace commands and config safety', () => {
       { enabled: 'false' },
       { hooks: { allowConversationAccess: 'false' } },
       { config: 'do-not-print' },
-      { config: { proactiveGreeting: [] } },
-      { config: { proactiveGreeting: { enabled: 'false' } } },
-      { config: { llmTimeoutMs: 'slow' } },
-      { config: { llmTimeoutMs: 0 } },
-      { config: { legacyEngagementRoot: '  ' } },
-      { config: { proactiveGreeting: { activeHoursStart: '24:00' } } },
-      { config: { proactiveGreeting: { activeHoursEnd: '08:75' } } },
-      { config: { proactiveGreeting: { userTimezone: 'Missing/Zone' } } },
-      { config: { proactiveGreeting: { agentId: '../alice' } } },
-      { config: { proactiveGreeting: { idleThresholdHours: -5 } } },
+      { config: { lifeAgents: 1 } },
+      { config: { lifeAgents: ['main','main'] } },
+      { config: { ownerDeviceId: '' } },
+      { config: { personaSource: 'everything' } },
+      { config: { allowLegacyImport: 1 } },
     ].map(entry => ({ plugins: { entries: { 'stella-timeline-plugin': entry } } })),
   ])('leaves malformed Timeline settings untouched for setup and doctor %#', config => {
     const source = JSON.stringify({ ...config, unrelated: 'do-not-print' });
@@ -86,24 +81,14 @@ describe('published workspace commands and config safety', () => {
     expect(fs.readdirSync(temp)).toEqual(['openclaw.json']);
   });
 
-  it('keeps concurrent config edits, cleans staging and reports a possibly enabled job', () => {
+  it('rejects retired flags without starting any automation or writing configuration', () => {
     env.OPENCLAW_CONFIG_PATH = path.join(temp, 'openclaw.json');
-    env.OPENCLAW_CLI_PATH = path.join(temp, 'mock-cli.mjs');
     fs.writeFileSync(env.OPENCLAW_CONFIG_PATH, '{}');
-    fs.writeFileSync(env.OPENCLAW_CLI_PATH, `
-      import fs from 'node:fs';
-      const verb = process.argv[3];
-      const job = {
-        id: 'verified', name: 'Proactive check (main)', agentId: 'main', enabled: verb !== 'list',
-        payload: { kind: 'agentTurn' }, delivery: { mode: 'announce', target: 'owner' },
-      };
-      if (verb === 'enable') fs.writeFileSync(process.env.OPENCLAW_CONFIG_PATH, '{"other":true}');
-      console.log(JSON.stringify(verb === 'list' ? { jobs: [job] } : job));
-    `);
-    const result = invoke('setup', '--enable-proactive-greeting');
-    expect(result.status).toBe(1);
-    expect(JSON.parse(result.stdout).issues[0]).toContain('Automation is enabled');
-    expect(JSON.parse(fs.readFileSync(env.OPENCLAW_CONFIG_PATH, 'utf8'))).toEqual({ other: true });
-    expect(fs.readdirSync(temp).filter(name => name.endsWith('.tmp'))).toEqual([]);
+    for (const option of ['--automation-id', '--enable-proactive-greeting']) {
+      const result = invoke('setup', option);
+      expect(result.status).toBe(1);
+      expect(JSON.parse(result.stdout).issues[0]).toContain('retired');
+    }
+    expect(fs.readFileSync(env.OPENCLAW_CONFIG_PATH, 'utf8')).toBe('{}');
   });
 });

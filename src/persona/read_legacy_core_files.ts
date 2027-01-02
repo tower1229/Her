@@ -1,19 +1,11 @@
-import * as fs from 'fs';
-import * as path from 'path';
+import { workspaceFile } from './workspace_text';
 import { LegacyCoreFiles } from './persona_source_types';
 
-function readTextFile(filePath: string): string {
-  try {
-    return fs.readFileSync(filePath, 'utf8');
-  } catch {
-    return '';
-  }
-}
-
 export function readLegacyCoreFiles(workspaceDir: string): LegacyCoreFiles {
-  const soul = readTextFile(path.join(workspaceDir, 'SOUL.md'));
-  const memory = readTextFile(path.join(workspaceDir, 'MEMORY.md')) || readTextFile(path.join(workspaceDir, 'memory.md'));
-  const identity = readTextFile(path.join(workspaceDir, 'IDENTITY.md')) || readTextFile(path.join(workspaceDir, 'IDENTITY'));
+  const read = (name: string) => workspaceFile(workspaceDir, name)?.read() ?? '';
+  const soul = read('SOUL.md');
+  const memory = read('MEMORY.md') || read('memory.md');
+  const identity = read('IDENTITY.md') || read('IDENTITY');
 
   return {
     soul,

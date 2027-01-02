@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { TimelineCommit } from '../../timeline-operation-api';
 
-// Shared by event, persona and engagement namespaces. Keep the on-disk key format stable.
+// Shared by event and legacy persona namespaces. Keep the on-disk key format stable.
 export function timelinePartitionId(agentId: string, workspaceDir: string): string {
   return createHash('sha256').update(JSON.stringify([agentId, workspaceDir])).digest('hex');
 }

@@ -19,7 +19,7 @@ import type { LlmJsonClient } from '../runtime/llm_json_client';
 export const PERSONA_CACHE_NAMESPACE = 'timeline-persona-cache-v3';
 const CONTRACT_VERSION = '1.0';
 const EXTRACTOR_VERSION = 'persona-v3-llm-complete';
-const VALIDATOR_VERSION = '3';
+const VALIDATOR_VERSION = '4';
 
 export interface LegacyPersonaContractExtractor {
   extractorVersion: string;
@@ -41,6 +41,8 @@ export interface PersonaCacheRecord {
   validator_version: string;
   contract: PersonaContractV1;
   cached_at: string;
+  partition: string;
+  sources: PersonaAvailableSource[];
 }
 
 export function computeLegacySourceHash(legacy: LegacyCoreFiles): string {
@@ -50,7 +52,7 @@ export function computeLegacySourceHash(legacy: LegacyCoreFiles): string {
     .digest('hex');
 }
 
-export function createLegacyPersonaExtractor(llmClient: LlmJsonClient, agentId = 'main'): LegacyPersonaContractExtractor {
+export function createLegacyPersonaExtractor(llmClient: LlmJsonClient, agentId: string): LegacyPersonaContractExtractor {
   return {
     extractorVersion: EXTRACTOR_VERSION,
     modelId: 'host-default',
@@ -58,7 +60,7 @@ export function createLegacyPersonaExtractor(llmClient: LlmJsonClient, agentId =
       const systemPrompt = [
         'You are the Timeline persona contract extractor.',
         'Convert legacy persona files (SOUL.md, MEMORY.md, IDENTITY.md) into a strict PersonaContractV1 JSON object.',
-        'Use the supplied allowed_sections field types: text is a string, list is an array of strings, and closeness is reserved, respectful or proactive.',
+        'Use the supplied allowed_sections field types: text is a string and list is an array of strings.',
         'Output raw JSON only with schema_version="1.0" and only grounded fields.',
       ].join('\n');
       const userPrompt = JSON.stringify({
@@ -83,6 +85,7 @@ export function createLegacyPersonaExtractor(llmClient: LlmJsonClient, agentId =
 }
 
 interface ExtractLegacyPersonaContractOptions {
+  assertCurrent?: () => void;
   workspaceDir: string;
   legacy: LegacyCoreFiles;
   extractor?: LegacyPersonaContractExtractor;
@@ -99,14 +102,33 @@ function deriveLegacyAvailableSources(legacy: LegacyCoreFiles): PersonaAvailable
   ].filter(Boolean) as PersonaAvailableSource[];
 }
 
+const snapshotKey = (partition: string) => partition + 'legacy:current';
+
+export async function readImportedPersona(store: KeyedStoreV2Like<PersonaCacheRecord>, partition: string) {
+  const saved = await store.lookup(snapshotKey(partition));
+  if (!saved) return;
+  const contract = matchingContract(saved, partition, saved.source_hash, EXTRACTOR_VERSION);
+  if (!contract) return;
+  return {
+    contract, available_sources: saved.sources, should_constrain_generation: hasPersonaConstraints(contract),
+    trace: { source_kind: 'legacy_core_files', files_found: [], parse_warnings: [],
+      cache_status: 'hit', extraction_attempts: 0, validation_failures: [] },
+  } satisfies LoadedPersonaContract;
+}
+
 function matchingContract(
-  cached: PersonaCacheRecord | undefined, sourceHash: string, version: string,
+  cached: PersonaCacheRecord, partition: string, sourceHash: string, version: string,
 ): PersonaContractV1 | undefined {
-  if (cached?.schema_version !== '3.0' || cached.source_hash !== sourceHash ||
+  if (cached.schema_version !== '3.0' || cached.partition !== partition || cached.source_hash !== sourceHash ||
+      typeof sourceHash !== 'string' || !/^[a-f0-9]{64}$/.test(sourceHash) ||
+      !Array.isArray(cached.sources) || !cached.sources.length || cached.sources.length > 3 ||
+      cached.sources.some(source => !['legacy_soul', 'legacy_identity', 'legacy_memory'].includes(source)) ||
       cached.contract_version !== CONTRACT_VERSION || cached.extractor_version !== version ||
       cached.validator_version !== VALIDATOR_VERSION) return;
   if (!validateCandidatePersonaContractPayload(cached.contract, CONTRACT_VERSION).ok) return;
-  return validatePersonaContract(cached.contract).ok ? normalizeCandidatePersonaContract(cached.contract) : undefined;
+  if (!validatePersonaContract(cached.contract).ok) return;
+  const contract = normalizeCandidatePersonaContract(cached.contract);
+  return hasPersonaConstraints(contract) ? contract : undefined;
 }
 
 interface ExtractionOutcome {
@@ -155,14 +177,16 @@ export async function extractLegacyPersonaContract(
   ].filter(Boolean);
   const sourceHash = computeLegacySourceHash(legacy);
   const version = extractor?.extractorVersion ?? EXTRACTOR_VERSION;
-  const cacheKey = (options.cachePartition ?? '') + `legacy:${sourceHash}:${CONTRACT_VERSION}:${version}:${VALIDATOR_VERSION}`;
+  const partition = options.cachePartition ?? '';
+  const cacheKey = snapshotKey(partition);
   const warnings: string[] = [];
   let status: LoadedPersonaContract['trace']['cache_status'] = cacheStore ? 'miss' : 'not_applicable';
   let outcome: ExtractionOutcome = { attempts: 0, failures: [] };
 
   if (cacheStore) {
     try {
-      outcome.contract = matchingContract(await cacheStore.lookup(cacheKey), sourceHash, version);
+      const saved = await cacheStore.lookup(cacheKey);
+      if (saved) outcome.contract = matchingContract(saved, partition, sourceHash, version);
       if (outcome.contract) status = 'hit';
     } catch {
       warnings.push('persona_cache_read_failed');
@@ -172,10 +196,13 @@ export async function extractLegacyPersonaContract(
   if (!outcome.contract && extractor) {
     const attempts = options.maxAttempts;
     const limit = attempts !== undefined && Number.isSafeInteger(attempts) ? Math.max(1, Math.min(2, attempts)) : 2;
+    options.assertCurrent?.();
     outcome = await extractValidated(legacy, extractor, limit);
-    if (outcome.contract && cacheStore) {
+    options.assertCurrent?.();
+    if (outcome.contract && cacheStore && hasPersonaConstraints(outcome.contract)) {
       try {
         await cacheStore.register(cacheKey, {
+          partition, sources: deriveLegacyAvailableSources(legacy),
           schema_version: '3.0', source_hash: sourceHash, contract_version: CONTRACT_VERSION,
           extractor_version: version, validator_version: VALIDATOR_VERSION,
           contract: outcome.contract, cached_at: new Date().toISOString(),

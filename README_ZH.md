@@ -1,62 +1,47 @@
-# Her · 让 OpenClaw 的对话有时间线
+# Her · 给 OpenClaw Agent 的生活时间线
 
-[English](README.md) · **简体中文** · [文档中心](docs/README.md) · [安装与升级](docs/install.md) · [接收偏好协议](docs/protocols/interaction-preferences/v1/guide.zh-CN.md)
+[English](README.md) · **简体中文** · [文档](docs/README.md) · [安装与升级](docs/install.md)
 
 <img src="assets/icon.png" alt="Her" width="80" height="80" align="right">
 
-> “你刚才说去散步了，现在回来了吗？”
+> “你刚才试的蓝围巾，后来留下了吗？”
 
-回答这句话，得知道散步什么时候开始、预计多久、后来有没有改变计划。Her 为 Agent 维护一条持续的生活时间线。它可以接着上次的场景聊，也能在你只想改一段代码时，把生活细节留在背景里。
+Agent 可以记下试戴、归还，或决定明天再去。生活由 Agent 在对话中推进。Her 在核实本人私聊后提供当下观察与历史记录。没有互动时不补写生活、不调模型、不发消息。
 
-和庄颜、Stella-Selfie 一起使用时，Her 会复核[城市名称和时区](assets/cities.md)，把已确认的地点、穿搭、光线和长事件阶段提供给自拍。即使第一句话是“发张自拍”，Stella 也能在核验头像后请求 Her 按人物档案、当地季节与作息补全当下。追问“你在干嘛”可以复用同一段活动。历史回看保持只读。旅行地点不明时不会填入今天的常住地。见[三件套接口](docs/tri-component-contract-v2.md)。
+## 开始使用
 
-[启用原生自拍](docs/install.md#启用原生自拍)后，可以让她先去商场，等到店再试衣、镜拍、离店拍前摄。照片随当前私聊返回。出发和抵达分开记录，回忆照片不改变当前地点。
+在本人的私密 WebChat 中输入 `/timeline` 查看当前记录。新安装可以是空白。安装并启用后，Agent 就能自行决定是否记录。试着说“披上那条蓝围巾看看，然后还给摊主”。稍后回顾发生过什么。再聊一个无关话题，检查有没有多余记录。
 
-## 先试一段对话
+当前记录过长时，`/timeline` 先省去重复摘要。完整场景仍放不下时返回 `display_too_large`。原始记录和 `timeline_resolve` 工具结果保留全部字段。
 
-| 你可以说 | 看什么 |
+| 能力 | 用法 |
 | --- | --- |
-| `/timeline` | 直接查看当前场景、持续事件和近期记录数。新工作区可以是空的，不调用模型 |
-| “陪我散步半小时吧。” | Agent 可通过 `timeline_transition` 记录场景变化。再查状态，核对[动作和时间](docs/timeline-consumption-protocol.md#用一次散步验证读写) |
-| “刚才在做什么？” | 利用已有场景回答。更早的回忆或需要细化的长事件可用 `timeline_resolve` |
-| “把这段话译成英文。” | 直接完成任务，无需交代地点或穿着 |
+| `timeline_resolve` | 读取当前或历史观察及版本。可将本轮已发布的单次观察交给受信任的本地读者。 |
+| `timeline_transition` | 提交 `baseRevision` 与自由书写的 `action`，只补充确定的细节。未提供的穿着、地点保持未知。 |
 
-场景属于 Agent 的生活叙事。生成的片段不能用来证明用户做过什么。需要区分已有记录与模型补全时，参阅[时间线读取指南](docs/timeline-consumption-protocol.md)。
+虚构购物不产生真实交易。Agent 也可能误解一段引用或假设。如需只读，可在 OpenClaw 策略中禁用 `timeline_transition`。详见[边界](docs/timeline-llm-runtime-boundary.md)和[调用示例](docs/timeline-consumption-protocol.md)。
 
-## 安装当前源码
+## 从本地安装
 
-Her 可独立运行。需要 OpenClaw `>=2026.12.21`。以 `2026.12.21` 为例，Node.js 需满足 `>=24.16.0 <25 || >=26.1.0`。先备份配置、状态和工作区。核对源码和插件请求的能力，在仓库根目录执行。将示例路径换成目标 Agent 的实际工作区。
+需要 OpenClaw `>=2026.12.21`，Node.js `>=24.22.1 <25 || >=26.12.1`。先备份配置、工作区与宿主状态，检查源码和插件请求的能力。在仓库根目录执行以下命令，按实际情况替换工作区路径。
 
 ```sh
 npm ci --ignore-scripts
 npm run verify
 npm pack --offline --ignore-scripts
-openclaw plugins install ./stella-timeline-plugin-3.0.0.tgz --accept-capabilities
+openclaw plugins install ./stella-timeline-plugin-5.0.0.tgz --accept-capabilities
 openclaw plugins enable stella-timeline-plugin
-node bin/openclaw-timeline-setup.mjs --workspace "$HOME/.openclaw/workspace"
 node bin/openclaw-timeline-doctor.mjs --workspace "$HOME/.openclaw/workspace"
-openclaw plugins list
 ```
 
-按宿主提示重启 Gateway，确认 `stella-timeline-plugin` 已启用，再发送 `/timeline`。首次安装默认关闭主动问候。已有安装、非默认配置或使用 ClawHub 时，先看[安装与升级](docs/install.md)。
+重启 Gateway 并开始新的私聊。Her 可单独使用，默认尝试读取工作区[公开人格档案](docs/PERSONA_PROFILE.md)。无需指定参与生活的 Agent，也无需复制 Skill。
 
-## 想让 Agent 主动问候时
+UTF-8 档案上限为 1 MiB。HTML 注释可单独成行或跟在完整的字段值之后。主会话优先读取最近追加的四条长期习惯，按原文顺序展示。
 
-Her 只在用户已同意、宿主任务与私聊目标均通过核验时提供问候提示。投递由 OpenClaw 处理。先看[如何开启、暂停和排查](docs/proactive-greeting.md)。
+## 从旧版升级
 
-用户本人、第三方设置页或[庄颜](https://github.com/tower1229/Zhuang-Yan)都能在当前工作区的 `USER.md` 写入偏好。已有列表时只改对应字段。
+v5 取消逐次确认和 Agent 名单。若选择 `legacy`，仅使用上次明确导入的有效快照。详见[迁移与回退](docs/install.md)。
 
-```markdown
-- Support reception mode:
-  - closeness_preference: reserved
-```
+v4 取消主动问候、整轮提取和查询补景。先停止旧实例，检查宿主的在途投递，保留旧退订记录。setup 只清理已废弃的插件选项，不改宿主任务。升级前请看[迁移说明](docs/proactive-greeting.md)。沿用原包名以兼容现有存储。
 
-`reserved` 让问候多等一会儿，给你留出空间。外显程度和情绪上限只影响措辞。手改后下一次合格检查会读取新值。写入任一偏好都不会开启问候。
-
-## 和庄颜一起使用
-
-- **建档后**　庄颜提供稳定的人物档案。成功的初始化或重建事件可让 Her 记录首个场景。访谈中的轮次跳过当下补全和后台提取，取消后恢复。用 `/persona init` 开始的访谈需要新版庄颜提供当轮标记。
-- **日常对话**　庄颜把五项接收偏好用于本人私聊。Her 只补充时间线，问候只用其中三项。
-- **发生长期变化**　确认搬家等变化后，Her 可提交六类受限补丁，由庄颜核验并更新受管档案。直接改写 SOUL 或 MEMORY 不会自动改动 PROFILE。
-
-接入其他生态可从[一个字段和离线示例](docs/protocols/interaction-preferences/v1/guide.zh-CN.md)开始。涉及人物演化或视觉场景时，再读[协作接口](docs/tri-component-contract-v2.md)。
+[架构](docs/architecture.md) · [测试](docs/testing-guide.md) · [更新记录](CHANGELOG.md) · [许可](LICENSE)

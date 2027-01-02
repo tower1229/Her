@@ -1,62 +1,47 @@
-# Her · A timeline for OpenClaw
+# Her · A private timeline for OpenClaw
 
-**English** · [简体中文](README_ZH.md) · [Documentation](docs/README.md) · [Install and upgrade](docs/install.md) · [Interaction Preferences v1](docs/protocols/interaction-preferences/v1/README.md)
+**English** · [简体中文](README_ZH.md) · [Documentation](docs/README.md) · [Upgrade](docs/install.md)
 
 <img src="assets/icon.png" alt="Her" width="80" height="80" align="right">
 
-> “You went for a walk earlier. Are you back yet?”
+> “You were trying out that blue scarf. Did you keep it?”
 
-To answer, an agent needs to know when the walk started, how long it was meant to last and whether anything changed. Her keeps a timeline across conversations. The agent can pick up a scene where it left off and keep those details in the background when you ask for help with code.
+An Agent can recall trying it on, giving it back, or deciding to return tomorrow. Every activity uses the same two tools. The Agent chooses what happens during a conversation. Her verifies the private session, records a snapshot and lets the Agent retrieve existing observations later. Quiet time creates no new entries, model calls or messages.
 
-With Zhuang-Yan and Stella-Selfie, Her checks [city identity and timezone](assets/cities.md) and supplies an event's outfit, light and macro phase. A first message such as “Send me a selfie” can establish a scene. After checking the avatar, Stella asks Her to reuse an active event or fill a gap from the persona, local time and recent history. Follow-up answers share that event. Historical shots remain read-only. Missing travel locations stay unknown. See the [integration contract](docs/tri-component-contract-v2.md).
+## Try it
 
-[Enable the native camera](docs/install.md#启用原生自拍) for a private photo in the current chat. Go shopping, wait for arrival, try on a coat and take a mirror selfie. After leaving the shop, a front-camera shot follows the new scene. Recalling the fitting leaves the current location unchanged.
+Start a private owner WebChat. Use `/timeline` to inspect the current entry without generating anything. A new timeline can be empty. Once enabled, the Agent can decide what to record. Say “Try the indigo scarf, then give it back.” Ask later what happened. Ask an unrelated question and check that nothing was added just to fill a gap.
 
-## Try a conversation
+For unusually long entries, `/timeline` omits the duplicate summary first. If the scene alone cannot fit, it reports `display_too_large`. The stored record and the `timeline_resolve` tool retain every field.
 
-| Say this | What to look for |
+| Tool | Contract |
 | --- | --- |
-| `/timeline` | Inspect the current scene, longer event and recent count without a model call. An empty timeline is fine on a fresh install. |
-| “Let's take a half-hour walk.” | The agent can record the change with `timeline_transition`. Check the [activity and time](docs/timeline-consumption-protocol.md#用一次散步验证读写) again. |
-| “What were you doing a moment ago?” | The agent can answer from recent context. Older history or a phase of a long event may need `timeline_resolve`. |
-| “Translate this paragraph into English.” | The agent can get straight to work without describing the room or its outfit. |
+| `timeline_resolve` | Read current or historical observations and the version. A short-lived reference can be shared with another trusted local reader in the same run. |
+| `timeline_transition` | Provide `baseRevision` and a free-form `action`. Include only known details. An earlier observation stays historical. |
 
-Scenes belong to the agent's narrative. A generated scene cannot establish what the user did. See the [consumption guide](docs/timeline-consumption-protocol.md) for the difference between a lookup and a generated detail.
+A fictional purchase has no effect on the outside world. The Agent can misread a story or a hypothetical. To keep a conversation read-only, deny `timeline_transition` through OpenClaw. See [model and privacy boundaries](docs/timeline-llm-runtime-boundary.md) and [examples](docs/timeline-consumption-protocol.md).
 
-## Install this checkout
+## Install from this checkout
 
-Her runs independently. Use OpenClaw `>=2026.12.21`. Host `2026.12.21` requires Node.js `>=24.16.0 <25 || >=26.1.0`. Back up the configuration, state and workspace. Review the source and requested capabilities, run these commands from the repository root and replace the sample workspace with the target agent's path.
+Use OpenClaw `>=2026.12.21` and Node.js `>=24.22.1 <25 || >=26.12.1`. Back up your configuration, state and workspace before changing an existing installation. Review the source and the requested capabilities, then run from the repository root.
 
 ```sh
 npm ci --ignore-scripts
 npm run verify
 npm pack --offline --ignore-scripts
-openclaw plugins install ./stella-timeline-plugin-3.0.0.tgz --accept-capabilities
+openclaw plugins install ./stella-timeline-plugin-5.0.0.tgz --accept-capabilities
 openclaw plugins enable stella-timeline-plugin
-node bin/openclaw-timeline-setup.mjs --workspace "$HOME/.openclaw/workspace"
 node bin/openclaw-timeline-doctor.mjs --workspace "$HOME/.openclaw/workspace"
-openclaw plugins list
 ```
 
-Restart the Gateway if prompted. Check that `stella-timeline-plugin` is enabled and send `/timeline`. Greetings are off on fresh installs. See [installation and upgrades](docs/install.md) for ClawHub, existing installations and alternate configuration paths.
+Restart the Gateway and open a fresh private chat. Her works independently. It reads an optional public [profile](docs/PERSONA_PROFILE.md) by default. No per-Agent setup or separate Skill copy is required.
 
-## Optional greetings
+A UTF-8 profile may be up to 1 MiB. Put HTML comments on separate lines or after a complete value. The context considers the four most recently appended habits, keeping them in file order.
 
-After consent and verification of the host automation and private recipient, Her can contribute a greeting instruction. OpenClaw handles delivery. See [setup, pause and recovery](docs/proactive-greeting.md).
+## Upgrading
 
-You, a third-party settings app or [Zhuang-Yan](https://github.com/tower1229/Zhuang-Yan) can provide this section in the target workspace's `USER.md`. Edit the existing field if the section is already present.
+v5 removes per-action prompts and the recording list. The `legacy` source uses the last explicitly imported valid snapshot. Review the [migration and rollback guide](docs/install.md).
 
-```markdown
-- Support reception mode:
-  - closeness_preference: reserved
-```
+v4 retires proactive greetings, automatic transcript extraction and generated reads. Stop old instances, inspect already scheduled deliveries and keep consent records intact. Setup removes only obsolete plugin options. It leaves host automations alone. Read the [migration notes](docs/proactive-greeting.md) before upgrading. The existing package ID preserves storage compatibility.
 
-`reserved` increases the waiting time and leaves space for the recipient. Expressiveness and emotional intensity affect wording only. The next eligible check reads the change. Preferences never enable contact.
-
-## With Zhuang-Yan
-
-- **Initialization** supplies a stable [persona profile](docs/PERSONA_PROFILE.md). A successful initialization or rebuild can seed the first scene. Interview turns skip current-scene generation and background extraction. Slash-command interviews require the run marker from the updated persona plugin.
-- **Conversation** uses up to five preferences in the owner's private chat through Zhuang-Yan. Her contributes timeline context and uses just three preferences for authorized greetings.
-- **Long-term changes** such as a confirmed move can travel in one of six restricted patches. Zhuang-Yan validates changes to the managed profile. Editing SOUL or MEMORY does not synchronize PROFILE.
-
-A third-party app can start with [one field and the offline examples](docs/protocols/interaction-preferences/v1/README.md). Profile changes and visual scenes have [separate interfaces](docs/tri-component-contract-v2.md).
+[Architecture](docs/architecture.md) · [Testing](docs/testing-guide.md) · [Changelog](CHANGELOG.md) · [License](LICENSE)

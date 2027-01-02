@@ -122,18 +122,3 @@ export function resolveHome(home: HomeCity): City | undefined {
     timezone: home.home_timezone, id: home.home_city_id,
   });
 }
-
-// Match a known, rejected name in a visual cue. Latin names such as Ho
-// must not match inside "photo". Han names can abut other Han characters.
-export function repeatsCity(value: string, city: string): boolean {
-  const name = city.split("/").at(-1)?.trim().normalize("NFKC").toLowerCase();
-  if (!name) return false;
-  const text = value.normalize("NFKC").toLowerCase();
-  const latin = /\p{Script=Latin}/u;
-  for (let i = text.indexOf(name); i !== -1; i = text.indexOf(name, i + 1)) {
-    if (latin.test(name.charAt(0)) && latin.test(text.charAt(i - 1))) continue;
-    if (latin.test(name.charAt(name.length - 1)) && latin.test(text.charAt(i + name.length))) continue;
-    return true;
-  }
-  return false;
-}

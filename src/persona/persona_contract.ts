@@ -3,7 +3,6 @@ import type { RhythmWindow } from './rhythm_windows';
 export type PersonaSourceKind = 'persona_profile' | 'legacy_core_files' | 'defaults_only';
 export type PersonaAvailableSource = 'persona_profile' | 'legacy_soul' | 'legacy_memory' | 'legacy_identity';
 
-export type PersonaClosenessPreference = 'reserved' | 'respectful' | 'proactive';
 
 export interface PersonaRichMetadata {
   persona_id?: string;
@@ -38,7 +37,6 @@ export interface PersonaContractV1 {
     social_style?: string;
     cognitive_style?: string;
     aesthetic_bias?: string;
-    closeness_preference?: PersonaClosenessPreference;
     values: string[];
   };
   memory: {
@@ -147,7 +145,7 @@ export function emptyPersonaContract(): PersonaContractV1 {
 type Section = Exclude<keyof PersonaContractV1, 'schema_version' | 'rich' | 'world_rhythm_constraints'>;
 type SectionKinds = {
   [S in Section]: { [K in keyof PersonaContractV1[S]]-?:
-    PersonaContractV1[S][K] extends string[] ? 'list' : K extends 'closeness_preference' ? 'closeness' : 'text' };
+    PersonaContractV1[S][K] extends string[] ? 'list' : 'text' };
 };
 
 export const PERSONA_FIELDS = {
@@ -157,7 +155,7 @@ export const PERSONA_FIELDS = {
   },
   soul: {
     temperament: 'text', emotional_style: 'text', social_style: 'text', cognitive_style: 'text',
-    aesthetic_bias: 'text', closeness_preference: 'closeness', values: 'list',
+    aesthetic_bias: 'text', values: 'list',
   },
   memory: {
     long_term_habits: 'list', long_term_preferences: 'list', durable_commitments: 'list',
@@ -178,16 +176,12 @@ export const PERSONA_FIELDS = {
   constraints: { must: 'list', should: 'list', avoid: 'list' },
 } satisfies SectionKinds;
 
+export const PROFILE_ITEM_LIMIT = 1024;
 const sections = Object.keys(PERSONA_FIELDS) as Section[];
 
-export function closenessPreference(value: unknown): PersonaClosenessPreference | undefined {
-  const s = typeof value === 'string' ? value.trim().toLowerCase() : '';
-  if (s === 'reserved' || s === 'respectful' || s === 'proactive') return s;
-  return undefined;
-}
 
 export function normalizePersonaSections(
-  source: Partial<Record<Section, unknown>>, format: 'profile' | 'model',
+  source: Partial<Record<Section, unknown>>, format: 'profile' | 'model', warnings?: string[],
 ): PersonaContractV1 {
   const contract = emptyPersonaContract();
   for (const section of sections) {
@@ -199,9 +193,20 @@ export function normalizePersonaSections(
       const value = (raw as Record<string, unknown>)[key];
       if (kind === 'list') {
         const list = Array.isArray(value) ? value : format === 'profile' ? [value] : [];
-        target[key] = list.filter((v): v is string => typeof v === 'string').map(v => v.trim()).filter(Boolean);
-      } else if (kind === 'closeness') {
-        target[key] = closenessPreference(value);
+        const items = list.filter((v): v is string => typeof v === 'string').map(v => v.trim()).filter(Boolean);
+        const seen = new Set<string>();
+        if (format === 'model') {
+          target[key] = items;
+          continue;
+        }
+        const accepted = items.filter(item => {
+          const folded = item.toLowerCase();
+          if (item.length > PROFILE_ITEM_LIMIT || seen.has(folded)) return false;
+          seen.add(folded);
+          return true;
+        });
+        if (accepted.length !== items.length) warnings?.push('Omitted oversized or duplicate items in ' + section + '.' + key);
+        target[key] = accepted;
       } else if (typeof value === 'string' && (format === 'model' || value.trim())) {
         target[key] = value.trim();
       }

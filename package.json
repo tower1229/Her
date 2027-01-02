@@ -1,7 +1,7 @@
 {
   "name": "stella-timeline-plugin",
-  "version": "3.0.0",
-  "description": "Native OpenClaw >=2026.12.21 timeline plugin with before_prompt_build direct injection, agent_end async extraction, openKeyedStoreV2 storage, Stella-Selfie visual consumption, and Zhuang-Yan v2.0 after_tool_call evolution.",
+  "version": "5.0.0",
+  "description": "Private OpenClaw timeline for autonomous life events, continuity, and read-only observations.",
   "keywords": [
     "openclaw",
     "skill",
@@ -73,7 +73,8 @@
     "openclaw@2026.12.21": {
       "minimatch": "11.0.27",
       "npm": "12.2.3",
-      "parse5": "8.1.1"
+      "parse5": "8.1.1",
+      "ws": "8.23.4"
     },
     "@jest/reporters@30": {
       "glob": "15.0.15"
@@ -94,9 +95,6 @@
     "dist",
     "bin",
     "scripts/doctor-openclaw-workspace.mjs",
-    "scripts/proactive-automation.mjs",
-    "scripts/proactive-target.cjs",
-    "scripts/legacy-engagement.cjs",
     "scripts/workspace-config.mjs",
     "scripts/setup-openclaw-workspace.mjs",
     "skills",

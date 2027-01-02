@@ -21,7 +21,9 @@ const client = new GatewayClient({
   onEvent: ({ event, payload }) => {
     if (event === 'chat' && ['final', 'aborted', 'error'].includes(payload?.state)) {
       const { runId, state, sessionKey } = payload;
-      if (payload.message || !chats.has(runId)) chats.set(runId, { runId, state, sessionKey, message: payload.message });
+      const diagnostic = process.env.HER_SYNTHETIC_DIAGNOSTICS === '1' && state === 'error'
+        ? String(payload.errorMessage ?? payload.error ?? 'No diagnostic').slice(0, 240) : undefined;
+      if (payload.message || !chats.has(runId)) chats.set(runId, { runId, state, sessionKey, message: payload.message, diagnostic });
     }
   },
   onConnectError: () => process.send({ error: 'Gateway connection failed' }),

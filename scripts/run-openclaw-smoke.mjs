@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict';
 import { hostExport } from './host-export.mjs';
 import { runGatewayE2e } from './gateway-probe.mjs';
-import { npmCliPath, packPlugin } from './plugin-package.mjs';
-import { checkConsentImport, checkPackedCli, checkScopedWrites } from './check-packed-plugin.mjs';
+import { npmCliPath, packPlugin, installArchives } from './plugin-package.mjs';
+import { checkPackedCli } from './check-packed-plugin.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,7 +22,7 @@ if (!process.argv.includes('--probe')) {
   const satisfies = createRequire(path.join(hostRoot, 'package.json'))('semver').satisfies;
   assert.ok(satisfies(hostVersion, pluginApiRange, { includePrerelease: true }), `Host ${hostVersion} does not satisfy ${pluginApiRange}`);
 
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'her-v3-smoke-'));
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'her-v5-smoke-'));
   const nodeBin = process.env.OPENCLAW_NODE_BIN || process.execPath;
   try {
     const pluginRoot = path.join(temp, 'node_modules', pluginId);
@@ -37,16 +37,17 @@ if (!process.argv.includes('--probe')) {
 
     const env = { ...process.env, OPENCLAW_STATE_DIR: path.join(temp, 'state'), OPENCLAW_CONFIG_PATH: path.join(temp, 'openclaw.json'), OPENCLAW_HOME: temp };
     checkPackedCli({ pluginRoot, nodeBin, npmCli, temp, env });
+    installArchives(hostRoot, nodeBin, env, [tarball]);
     const child = spawn(nodeBin, [scriptPath, '--probe', hostRoot, temp], { cwd: temp, env, stdio: 'inherit' });
     const status = await new Promise((resolve, reject) => {
-      const t = setTimeout(() => child.kill(), 120000);
+      const t = setTimeout(() => child.kill(), 180000);
       child.once('error', (e) => { clearTimeout(t); reject(e); });
       child.once('exit', (c) => { clearTimeout(t); resolve(c); });
     });
     assert.equal(status, 0, 'Layer 1 host probe failed');
 
     if (process.argv.includes('--with-e2e')) {
-      const e2e = await runGatewayE2e(hostRoot, pluginRoot, nodeBin, pluginId);
+      const e2e = await runGatewayE2e(hostRoot, [tarball], nodeBin);
       console.log('Gateway E2E passed:', JSON.stringify(e2e));
     }
   } finally {
@@ -58,18 +59,17 @@ if (!process.argv.includes('--probe')) {
   const dist = path.join(hostRoot, 'dist');
   const workspaceDir = path.join(temp, 'workspace');
   fs.mkdirSync(workspaceDir, { recursive: true });
+  const entry = JSON.parse(fs.readFileSync(process.env.OPENCLAW_CONFIG_PATH, 'utf8')).plugins.entries[pluginId];
+  assert.equal(entry.enabled, true);
+  assert.equal(entry.config?.lifeAgents, undefined);
   const config = {
     agents: { defaults: { workspace: workspaceDir } },
     memory: { search: { provider: 'none' } },
     plugins: {
       allow: [pluginId, 'memory-core'],
-      load: { paths: [path.join(temp, 'node_modules', pluginId)] },
-      entries: { [pluginId]: {
-        enabled: true, hooks: { allowPromptModification: true, allowConversationAccess: true },
-        config: { proactiveGreeting: { enabled: true, agentId: 'main' }, legacyEngagementRoot: 'v2-consent' },
-      } },
+      entries: { [pluginId]: entry },
     },
-    tools: { profile: 'coding', alsoAllow: [pluginId] },
+    tools: { profile: 'coding' },
   };
   fs.writeFileSync(process.env.OPENCLAW_CONFIG_PATH, JSON.stringify(config));
 
@@ -80,44 +80,21 @@ if (!process.argv.includes('--probe')) {
   const plugin = registry.plugins.find((p) => p.id === pluginId);
   assert.equal(plugin?.status, 'loaded', JSON.stringify({ plugin, diagnostics: registry.diagnostics }));
 
-  const tools = await resolveTools({ context: { config, workspaceDir, agentId: 'main', sessionKey: 'agent:main:main', sandboxed: false }, runtimeRegistry: registry, existingToolNames: new Set(), toolAllowlist: [pluginId] });
+  const tools = await resolveTools({ context: { config, workspaceDir, agentId: 'main', sessionKey: 'agent:main:main', sandboxed: false }, runtimeRegistry: registry, existingToolNames: new Set() });
   const transitionTool = tools.find((t) => t.name === 'timeline_transition');
   const resolveTool = tools.find((t) => t.name === 'timeline_resolve');
   assert.ok(transitionTool && resolveTool, 'Missing timeline tools');
 
   const hooks = registry.typedHooks.filter((h) => h.pluginId === pluginId).map((h) => h.hookName);
-  for (const h of ['before_prompt_build', 'agent_end', 'heartbeat_prompt_contribution', 'after_tool_call', 'message_received', 'message_sent']) {
-    assert.ok(hooks.includes(h), `Missing typed hook ${h}: ${JSON.stringify(hooks)}`);
+  for (const hook of ['before_tool_call', 'heartbeat_prompt_contribution', 'after_tool_call', 'message_received', 'message_sent']) {
+    assert.ok(!hooks.includes(hook), 'Unexpected hook ' + hook);
   }
-
-  // Write via zero-LLM transition, reload plugin, verify openKeyedStoreV2 persistence & Stella-Selfie consumption
-  const trRes = await transitionTool.execute('smoke-1', { location: '西湖茶室', action: '品龙井看书', activityMode: 'leisure', appearance: '浅色针织衫', lightingHint: '柔光窗景', estimatedDurationMinutes: 90 });
-  assert.equal(JSON.parse(trRes.content[0].text).ok, true);
-
-  await checkConsentImport({ workspaceDir, pluginId, registry });
-  const registry2 = await load({ config, workspaceDir, cache: false });
-  await checkConsentImport({ workspaceDir, pluginId, registry: registry2, reload: true });
-  const tools2 = await resolveTools({ context: { config, workspaceDir, agentId: 'main', sessionKey: 'agent:main:main', sandboxed: false }, runtimeRegistry: registry2, existingToolNames: new Set(), toolAllowlist: [pluginId] });
-  const resolved = JSON.parse((await tools2.find((t) => t.name === 'timeline_resolve').execute('smoke-2', { query: '现在' })).content[0].text);
-  assert.equal(resolved.ok, true);
-  assert.equal(resolved.resolution_summary.llm_calls, 0);
-  assert.ok(resolved.result.consumption.selfie_ready.location.includes('西湖茶室'));
-  assert.equal(resolved.result.consumption.scene.lighting_hint, '柔光窗景');
-  assert.equal(fs.existsSync(path.join(workspaceDir, 'memory')), false);
-  assert.equal(fs.existsSync(path.join(workspaceDir, 'HEARTBEAT.md')), false);
-
-  await checkScopedWrites({
-    resolveTools, config, workspaceDir, registry: registry2, pluginId, tools: tools2,
-    initialId: JSON.parse(trRes.content[0].text).transition.event_id,
-  });
-
-  // Policy gate verification
-  const blockedConfig = structuredClone(config);
-  blockedConfig.plugins.entries[pluginId].hooks = { allowPromptModification: false, allowConversationAccess: false };
-  const blocked = await load({ config: blockedConfig, workspaceDir, cache: false, activate: false });
-  const blockedHooks = blocked.typedHooks.filter((h) => h.pluginId === pluginId).map((h) => h.hookName);
-  assert.ok(!blockedHooks.includes('before_prompt_build') && !blockedHooks.includes('agent_end') && !blockedHooks.includes('heartbeat_prompt_contribution'));
-
-  console.log(JSON.stringify({ host: hostVersion, node: process.versions.node, plugin: plugin.status, tools: tools.map((t) => t.name), hooks, packedCli: 'passed', v2ConsentAfterReload: 'passed', agentIsolation: 'passed', atomicInterrupts: 'passed', persistenceAfterReload: 'passed', zeroLegacyFiles: 'passed', hookPolicyGates: 'passed' }));
+  assert.ok(hooks.includes('agent_end') && hooks.includes('before_prompt_build'), 'Missing private context hooks');
+  // No trusted owner attached to this generic tools resolution.
+  await assert.rejects(async () => transitionTool.execute('probe', { action: 'hello', baseRevision: 0 }),
+    /invocation authority is unavailable outside an admitted run/);
+  assert.deepEqual(fs.readdirSync(workspaceDir), []);
+  console.log(JSON.stringify({ host: hostVersion, node: process.versions.node, plugin: plugin.status,
+    tools: tools.map(t => t.name), hooks, packedCli: 'passed', unknownOwner: 'denied', install: 'defaults' }));
   process.exit(0);
 }

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { checkTargets, installChanges, planSync } from './local-sync-files.mjs';
 import { packPlugin, repoRoot, runNpm } from './plugin-package.mjs';
-import { openClawCliCommand } from './proactive-automation.mjs';
-import { patchOpenClawConfigV3 } from './setup-openclaw-workspace.mjs';
+import { patchOpenClawConfig } from './setup-openclaw-workspace.mjs';
 import { defaultConfigPath, readConfig, saveConfig, TIMELINE_PLUGIN_ID, TIMELINE_VERSION } from './workspace-config.mjs';
 
 function parseArgs(argv) {
@@ -60,11 +60,29 @@ function restartGateway(command, options) {
   }
 }
 
+function openClawCliCommand() {
+  // npm installs a .cmd shim on Windows. Invoke its JS entry without a shell.
+  const entry = process.env.OPENCLAW_CLI_PATH;
+  if (entry) {
+    if (!path.isAbsolute(entry)) throw new Error('OPENCLAW_CLI_PATH must be absolute.');
+    return /\.[cm]?js$/i.test(entry) ? [process.execPath, entry] : [entry];
+  }
+  if (process.platform === 'win32') {
+    const dirs = [path.dirname(process.execPath), ...(process.env.PATH || '').split(path.delimiter)];
+    for (const dir of dirs) {
+      if (!path.isAbsolute(dir)) continue;
+      const module = path.join(dir, 'node_modules/openclaw/openclaw.mjs');
+      if (fs.existsSync(module)) return [process.execPath, module];
+    }
+  }
+  return ['openclaw'];
+}
+
 function sync(options) {
   const restartCommand = options.restart ? openClawCliCommand() : null;
   checkTargets(options, TIMELINE_PLUGIN_ID);
   const { config, source } = readConfig(options.config);
-  const updated = patchOpenClawConfigV3(config);
+  const updated = patchOpenClawConfig(config);
   if (options.build) runNpm(['run', 'build']);
   const pkg = packPlugin();
   if (pkg.name !== TIMELINE_PLUGIN_ID || pkg.version !== TIMELINE_VERSION) {

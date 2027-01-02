@@ -89,8 +89,9 @@ describe('parsePersonaProfileMarkdown', () => {
 
     expect(parsed.sections.soul?.temperament).toBe('quiet');
     expect(parsed.parse_warnings).toContain(
-      'Ignored malformed line in section "soul": This prose line should not be silently swallowed.',
+      'Ignored malformed line in section "soul"',
     );
+    expect(JSON.stringify(parsed.parse_warnings)).not.toContain('This prose line');
   });
 
   it('reads from persona/PERSONA_PROFILE.md under the workspace root', () => {
@@ -124,6 +125,35 @@ describe('parsePersonaProfileMarkdown', () => {
     expect(parsed.parse_warnings).toEqual([]);
   });
 
+  it.each([
+    '<!-- unclosed\n- occupation_style: HIDDEN',
+    '<!-- outer\n<!-- inner -->\n- occupation_style: HIDDEN\n-->',
+    '- occupation_<!-- split -->style: HIDDEN',
+    '-->\n- occupation_style: HIDDEN',
+  ])('rejects ambiguous comments without publishing partial fields or diagnostics (%#)', suffix => {
+    const parsed = parsePersonaProfileMarkdown('## Identity\r\n- display_name: Lin\r\n' + suffix);
+    expect(parsed.found).toBe(false);
+    expect(parsed.sections).toEqual({});
+    expect(parsed.parse_warnings).toEqual(['Ambiguous profile comment']);
+  });
+
+  it('does not promote orphaned child bullets to profile facts', () => {
+    const parsed = parsePersonaProfileMarkdown([
+      '## Identity', '<!-- - routine_context: -->', '  - occupation_style: HIDDEN', '- display_name: Lin',
+    ].join('\n'));
+    expect(parsed.sections.identity).toEqual({ display_name: 'Lin' });
+    expect(parsed.parse_warnings).toEqual(['Ignored malformed line in section "identity"']);
+  });
+
+  it('skips a long malformed bullet without losing a spaced bold field or the colon in its value', () => {
+    const spaces = ' '.repeat(384 * 1024);
+    const parsed = parsePersonaProfileMarkdown([
+      '## Identity', '-' + spaces + 'malformed', '*' + spaces + '**occupation_style:** Studio: 画师',
+    ].join('\n'));
+    expect(parsed.sections.identity?.occupation_style).toBe('Studio: 画师');
+    expect(parsed.parse_warnings).toEqual(['Ignored malformed line in section "identity"']);
+  });
+
   it('matches the shared PERSONA_PROFILE.md golden conformance fixture', () => {
     const golden = JSON.parse(
       fs.readFileSync(path.join(__dirname, 'fixtures', 'persona-profile-golden.json'), 'utf8'),
@@ -135,6 +165,8 @@ describe('parsePersonaProfileMarkdown', () => {
     expect(parsed.sections.meta?.home_city_id).toBe(golden.expected.home_city_id);
     expect(parsed.sections.meta?.home_timezone).toBe(golden.expected.home_timezone);
     expect(parsed.sections.identity?.display_name).toBe(golden.expected.display_name);
+    expect(parsed.sections.identity?.occupation_style).toBe(golden.expected.occupation_style);
+    expect(JSON.stringify(parsed.sections)).not.toContain('HIDDEN');
     expect(parsed.sections.identity?.base_environment).toBe(golden.expected.base_environment);
     expect(parsed.sections.identity?.common_zones).toEqual(golden.expected.common_zones);
     expect(parsed.sections.soul?.aesthetic_bias).toBe(golden.expected.aesthetic_bias);

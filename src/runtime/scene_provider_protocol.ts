@@ -1,94 +1,85 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import type { Scene } from '../lib/types';
+import type { OpenClawPluginToolContext } from 'openclaw/plugin-sdk/core';
 
-export const SCENE_PROVIDER_SYMBOL = Symbol.for("openclaw.ecosystem.scene-provider.v1");
-
-export const SCENE_PROVIDER_V2_SYMBOL = Symbol.for("openclaw.ecosystem.scene-provider.v2");
-
-export interface SceneLookup {
-  query: string;
-  mode: "read_only_fast" | "read_only";
+export type SceneInvocation = {
+  agentId: string; sessionKey: string; sessionId: string; runId: string;
+  workspace: string; sender: string; channel: string; account: string;
+};
+export function normalizeWorkspace(dir: string) {
+  const real = realpathSync.native(resolve(dir));
+  return process.platform === 'win32' ? real.toLowerCase() : real;
 }
 
-export interface SceneInvocation {
-  toolCallId: string;
-  runId?: string;
-  agentId: string;
-  sessionKey: string;
-  workspaceDir: string;
+// A forwarded or queued route cannot inherit the sender's private turn.
+export function sameExternalInput(ctx: Pick<OpenClawPluginToolContext, 'inputProvenance' | 'sessionKey' | 'sessionId'>, channel?: string) {
+  const source = ctx.inputProvenance;
+  return !source || (source.kind === 'external_user' && !source.jobId && !source.sourceTool && !source.sourceRole &&
+    !source.sourceRelation && !source.internalPluginId && (!source.sourceSessionKey || source.sourceSessionKey === ctx.sessionKey) &&
+    (!source.originSessionId || source.originSessionId === ctx.sessionId) &&
+    (!source.sourceChannel || source.sourceChannel === channel));
 }
 
-export interface SceneReadRequest extends SceneInvocation {
-  lookup: SceneLookup;
+function matchingDelivery(ctx: OpenClawPluginToolContext) {
+  const route = ctx.deliveryContext;
+  if (!route) return true;
+  if (route.threadId != null || route.deliveryIntent || (route.channel && route.channel !== ctx.messageChannel) ||
+      (route.accountId && route.accountId !== (ctx.agentAccountId || 'default'))) return false;
+  if (!route.to || route.to === ctx.requesterSenderId || route.to === ctx.sessionKey) return true;
+  return ctx.messageChannel === 'webchat' && (route.to === 'webchat' ||
+    (route.to === 'dashboard' && ctx.sessionKey?.startsWith('agent:' + ctx.agentId + ':dashboard:')));
 }
 
-export type SceneReadResponse =
-  | { ok: true; resolved: unknown; expectedEventId?: string }
-  | { ok: false; code: string; message: string };
-
-export interface SceneProviderV1 {
-  readonly version: 1;
-  readonly pluginId: string;
-  matchesScope(workspaceRealPath: string, agentId: string): boolean;
-  readScene(request: SceneReadRequest): Promise<SceneReadResponse>;
+export function privateWebChat(agent: string, sessionKey: string, channel?: string) {
+  return channel === 'webchat' && (sessionKey === 'agent:' + agent + ':main' ||
+    (sessionKey.startsWith('agent:' + agent + ':') && /^dashboard:[0-9a-f-]+$/i.test(sessionKey.slice(('agent:' + agent + ':').length))));
 }
 
-export interface SceneReference {
-  eventId: string;
-  observedAt: string;
+export function privateRoute(agent: string, sessionKey: string, channel: string, sender?: string, account?: string) {
+  const prefix = 'agent:' + agent + ':';
+  if (!sessionKey.startsWith(prefix)) return false;
+  const route = sessionKey.slice(prefix.length);
+  if (route === 'main' || privateWebChat(agent, sessionKey, channel)) return true;
+  const direct = /^(?:([^:]+):(?:([^:]+):)?)?direct:([^:]+)$/.exec(route);
+  return !!direct && (!sender || direct[3] === sender) && (!direct[1] || direct[1] === channel) &&
+    (!direct[2] || direct[2] === (account || 'default'));
 }
 
-export interface SceneProviderV2 extends Omit<SceneProviderV1, "version"> {
-  readonly version: 2;
-  observeCurrent(request: SceneInvocation & { signal?: AbortSignal }): Promise<SceneReadResponse>;
-  revisitScene?(request: SceneInvocation & { reference: SceneReference }): Promise<SceneReadResponse>;
+// Tool catalogs can be built before a live requester or audience is bound.
+export function supportedContext(ctx: OpenClawPluginToolContext) {
+  const { agentId, messageChannel, sessionKey, memoryAudience } = ctx;
+  if (ctx.senderIsOwner === false || ctx.backgroundRun || ctx.memoryFlush || ctx.sandboxed ||
+      !sameExternalInput(ctx, messageChannel) || !matchingDelivery(ctx)) return false;
+  if (memoryAudience && (memoryAudience.kind !== 'owner-private' || (agentId && memoryAudience.agentId !== agentId))) return false;
+  if (messageChannel && messageChannel !== 'webchat' && !memoryAudience && ctx.runId) return false;
+  return !(agentId && sessionKey && messageChannel) ||
+    privateRoute(agentId, sessionKey, messageChannel, ctx.requesterSenderId, ctx.agentAccountId);
 }
 
-type Provider = SceneProviderV1 | SceneProviderV2;
-
-export function normalizeWorkspaceScope(dir: string): string {
-  let resolved: string;
-  try {
-    resolved = fs.realpathSync.native(dir);
-  } catch {
-    resolved = path.resolve(dir);
-  }
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
-function getRegistry(version: Provider["version"]): Map<symbol, Provider> {
-  const key = version === 2 ? SCENE_PROVIDER_V2_SYMBOL : SCENE_PROVIDER_SYMBOL;
-  const holder = globalThis as Record<PropertyKey, unknown>;
-  const existing = holder[key];
-  if (existing instanceof Map) {
-    return existing as Map<symbol, Provider>;
-  }
-  const created = new Map<symbol, Provider>();
-  holder[key] = created;
-  return created;
-}
-
-export function registerSceneProvider(provider: Provider): () => void {
-  const registry = getRegistry(provider.version);
-  const token = Symbol(provider.pluginId);
-  registry.set(token, provider);
-  let disposed = false;
-  return () => {
-    if (disposed) return;
-    disposed = true;
-    registry.delete(token);
-  };
-}
-
-export function findSceneProvider(workspaceDir: string, agentId: string): Provider | undefined {
-  if (!workspaceDir || !agentId) return undefined;
-  const normalized = normalizeWorkspaceScope(workspaceDir);
-  for (const version of [2, 1] as const) {
-    const providers = [...getRegistry(version).values()];
-    for (let i = providers.length - 1; i >= 0; i -= 1) {
-      const provider = providers[i];
-      if (provider?.version === version && provider.matchesScope(normalized, agentId)) return provider;
+export function privateInvocation(ctx: OpenClawPluginToolContext, signal?: AbortSignal): SceneInvocation {
+  const { agentId, sessionKey, sessionId, runId, workspaceDir, requesterSenderId, messageChannel, memoryAudience } = ctx;
+  if (signal?.aborted || !ctx.assertInvocationCurrent || !agentId || !sessionId || !runId ||
+      !requesterSenderId || !messageChannel || !workspaceDir || !sessionKey?.startsWith('agent:' + agentId + ':') ||
+      ctx.senderIsOwner !== true || !supportedContext(ctx)) throw new Error('Private invocation required');
+  ctx.assertInvocationCurrent();
+  if (memoryAudience) {
+    if (memoryAudience.kind !== 'owner-private' || memoryAudience.agentId !== agentId || !ctx.assertMemoryAudienceCurrent) {
+      throw new Error('Owner-only audience required');
     }
+    ctx.assertMemoryAudienceCurrent();
+  } else {
+    if (!privateWebChat(agentId, sessionKey, messageChannel)) throw new Error('Unverified private session');
   }
-  return undefined;
+  return { agentId, sessionKey, sessionId, runId, workspace: normalizeWorkspace(workspaceDir),
+    sender: requesterSenderId, channel: messageChannel, account: ctx.agentAccountId ?? '' };
+}
+
+export const PUBLISHED_SCENES = Symbol.for('openclaw.ecosystem.published-scenes.v1');
+
+export interface PublishedSceneSource {
+  readonly readTool?: string;
+  resolvePublished(ref: string, invocation: SceneInvocation): Promise<
+    { ok: true; kind: 'current' | 'history'; scene: Scene } | { ok: false; code: 'expired' | 'changed' | 'unavailable' }
+  >;
 }

@@ -1,8 +1,7 @@
-import * as fs from 'fs';
-import * as path from 'path';
+import { PROFILE_RELATIVE_PATH, workspaceFile } from './workspace_text';
 import { ParsedPersonaProfile, PersonaStructuredSection, PersonaStructuredValue } from './persona_source_types';
 
-export const PROFILE_RELATIVE_PATH = path.join('persona', 'PERSONA_PROFILE.md');
+export { PROFILE_RELATIVE_PATH };
 
 type SupportedSectionName =
   | 'meta'
@@ -25,14 +24,6 @@ const SECTION_NAME_MAP: Record<string, SupportedSectionName | undefined> = {
   'constraint rules': 'constraint_rules',
 };
 
-function readTextFile(filePath: string): string {
-  try {
-    return fs.readFileSync(filePath, 'utf8');
-  } catch {
-    return '';
-  }
-}
-
 function normalizeSectionHeading(raw: string): SupportedSectionName | undefined {
   const name = raw.trim().toLowerCase();
   return Object.hasOwn(SECTION_NAME_MAP, name) ? SECTION_NAME_MAP[name] : undefined;
@@ -54,6 +45,7 @@ function parseStructuredSection(
   warnings: string[],
 ): PersonaStructuredSection {
   const entries: PersonaStructuredSection = Object.create(null);
+  const duplicates = new Set<string>();
   let yaml: PersonaStructuredSection | undefined;
   let list: string[] | undefined;
 
@@ -70,23 +62,33 @@ function parseStructuredSection(
       list = undefined;
       continue;
     }
-    const nested = line.match(/^\s{2,}[-*]\s+(.+)$/)?.[1];
-    if (nested && list) {
-      list.push(nested.trim());
+    // Parse indentation and the list marker before the field so long spacing is consumed once.
+    const item = line.match(/^\s*[-*]\s+(\S.*)$/)?.[1];
+    if (item && /^\s{2,}/.test(line)) {
+      if (list) list.push(item.trim());
+      else warnings.push(`Ignored malformed line in section "${sectionName}"`);
       continue;
     }
 
     list = undefined;
     const match = yaml
-      ? line.match(/^([A-Za-z0-9_ -]+):\s*(.*)$/)
-      : line.match(/^\s*[-*]\s+(?:\*{1,2})?([^:*]+?)(?:\*{1,2})?:\*{0,2}\s*(.*)$/);
+      ? line.match(/^([A-Za-z0-9_ -]+):(.*)$/)
+      : item?.match(/^\*{0,2}([^:*]+?)\*{0,2}:\*{0,2}(.*)$/);
     const key = normalizeEntryKey(match?.[1] ?? '');
     if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') {
       const kind = yaml ? 'YAML line' : 'line';
-      warnings.push(`Ignored malformed ${kind} in section "${sectionName}": ${line.trim()}`);
+      warnings.push(`Ignored malformed ${kind} in section "${sectionName}"`);
       continue;
     }
     const target = yaml ?? entries;
+    if (Object.hasOwn(entries, key) || Object.hasOwn(target, key) || duplicates.has(key)) {
+      if (sectionName === 'meta' && key === 'schema_version') throw new Error('Ambiguous profile version');
+      warnings.push('Ignored duplicate field in ' + sectionName);
+      duplicates.add(key);
+      delete entries[key];
+      delete target[key];
+      continue;
+    }
     const value = match?.[2]?.trim();
     if (value) {
       target[key] = parseInlineValue(value);
@@ -100,31 +102,49 @@ function parseStructuredSection(
   return entries;
 }
 
+// Comments can disable whole declarations or follow a value. Never join fragments
+// across a comment: that could manufacture a key, heading or value the author hid.
+function activeProfileLines(text: string): string[] | undefined {
+  const lines = text.split(/\r\n?|\n/);
+  let hidden = false;
+  for (const [index, line] of lines.entries()) {
+    if (!hidden && !line.includes('<!--') && !line.includes('-->')) continue;
+    const parts = line.split(/(<!--|-->)/);
+    lines[index] = hidden ? '' : parts[0]!;
+    for (let i = 1; i < parts.length; i += 2) {
+      const opening = parts[i] === '<!--';
+      if (opening === hidden || (!opening && parts[i + 1]!.trim())) return;
+      hidden = opening;
+    }
+  }
+  return hidden ? undefined : lines;
+}
+
 export function parsePersonaProfileMarkdown(rawText: string): ParsedPersonaProfile {
-  const text = rawText.trim();
-  if (!text) {
+  const lines = activeProfileLines(rawText.trim());
+  if (!lines?.some(line => line.trim())) {
     return {
       found: false,
       raw_text: '',
       sections: {},
-      parse_warnings: [],
+      parse_warnings: lines ? [] : ['Ambiguous profile comment'],
     };
   }
 
   const sections: ParsedPersonaProfile['sections'] = {};
   const warnings: string[] = [];
-  const lines = rawText.split(/\r?\n/);
   let currentSection: SupportedSectionName | undefined;
   let buffer: string[] = [];
 
   function flushCurrentSection(): void {
     if (!currentSection) return;
+    if (Object.hasOwn(sections, currentSection)) throw new Error('Ambiguous profile sections');
     sections[currentSection] = parseStructuredSection(currentSection, buffer, warnings);
     buffer = [];
   }
 
   for (const line of lines) {
-    const sectionMatch = line.match(/^##\s+(.+)$/)?.[1];
+    const sectionMatch = line.match(/^##\s+(\S.*)$/)?.[1];
     if (sectionMatch) {
       flushCurrentSection();
       currentSection = normalizeSectionHeading(sectionMatch);
@@ -146,6 +166,5 @@ export function parsePersonaProfileMarkdown(rawText: string): ParsedPersonaProfi
 }
 
 export function readPersonaProfile(workspaceDir: string): ParsedPersonaProfile {
-  const filePath = path.join(workspaceDir, PROFILE_RELATIVE_PATH);
-  return parsePersonaProfileMarkdown(readTextFile(filePath));
+  return parsePersonaProfileMarkdown(workspaceFile(workspaceDir, PROFILE_RELATIVE_PATH)?.read() ?? '');
 }

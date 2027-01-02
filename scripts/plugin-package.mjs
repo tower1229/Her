@@ -37,3 +37,31 @@ export function packPlugin(destination) {
   }
   return entry;
 }
+
+export function installArchives(hostRoot, nodeBin, env, archives) {
+  const cwd = env.OPENCLAW_HOME;
+  if (!cwd || !path.isAbsolute(cwd) || path.dirname(env.OPENCLAW_CONFIG_PATH) !== cwd ||
+      env.OPENCLAW_STATE_DIR !== path.join(cwd, 'state')) throw new Error('Isolated installation required');
+  fs.mkdirSync(env.OPENCLAW_STATE_DIR, { recursive: true });
+  for (const archive of archives) {
+    if (!path.isAbsolute(archive) || !archive.endsWith('.tgz') || !fs.statSync(archive).isFile()) {
+      throw new Error('Expected a local package');
+    }
+    const install = spawnSync(nodeBin, [
+      path.join(hostRoot, 'openclaw.mjs'), 'plugins', 'install', archive, '--accept-capabilities', '--force',
+    ], { cwd, encoding: 'utf8', timeout: 180_000, windowsHide: true, env });
+    if (install.error) throw install.error;
+    if (install.status !== 0) throw new Error('Isolated package install failed. ' + install.stderr.slice(-1000));
+  }
+  const installed = JSON.parse(fs.readFileSync(env.OPENCLAW_CONFIG_PATH, 'utf8')).plugins.entries;
+  const entries = {};
+  for (const dir of fs.readdirSync(path.join(env.OPENCLAW_STATE_DIR, 'extensions'))) {
+    const file = path.join(env.OPENCLAW_STATE_DIR, 'extensions', dir, 'openclaw.plugin.json');
+    if (!fs.existsSync(file)) continue;
+    const { id } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (dir !== id || !installed[id]?.enabled) throw new Error('Package was not enabled');
+    entries[id] = installed[id];
+  }
+  if (Object.keys(entries).length !== archives.length) throw new Error('Incomplete isolated installation');
+  return entries;
+}

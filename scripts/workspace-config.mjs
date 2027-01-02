@@ -12,33 +12,16 @@ function requireObject(value, field) {
   }
 }
 
-function checkSetting(key, field, rule) {
-  if (rule.type === 'integer') {
-    if (!Number.isSafeInteger(field) || (rule.minimum !== undefined && field < rule.minimum)) throw new Error('Invalid integer for Timeline setting ' + key);
-    return;
-  }
-  if (typeof field !== rule.type) throw new Error('Invalid type for Timeline setting ' + key);
-  if (rule.type !== 'string') return;
-  if ((rule.minLength && field.trim().length < rule.minLength) || (rule.pattern && !new RegExp(rule.pattern).test(field))) {
-    throw new Error('Invalid value for Timeline setting ' + key);
-  }
-  if (key === 'userTimezone') {
-    try {
-      new Intl.DateTimeFormat('en', { timeZone: field });
-    } catch {
-      throw new Error('Invalid Timeline userTimezone. Specify an IANA timezone.');
-    }
-  }
-}
-
 function checkFields(value, schema) {
-  for (const [key, rule] of Object.entries(schema.properties)) {
-    if (!Object.hasOwn(value, key)) continue;
-    const field = value[key];
-    if (rule.type === 'object') {
-      requireObject(field, key);
-      checkFields(field, rule);
-    } else checkSetting(key, field, rule);
+  for (const [key, field] of Object.entries(value)) {
+    const rule = Object.hasOwn(schema.properties, key) && schema.properties[key];
+    if (!rule) throw new Error('Unknown Timeline setting. Review the migration guide before changing the configuration.');
+    if (rule.type === 'integer' && Number.isSafeInteger(field)) continue;
+    const valid = rule.type === 'array'
+      ? Array.isArray(field) && new Set(field).size === field.length && field.every(item => typeof item === 'string' && item.trim())
+      : typeof field === rule.type && field !== null && !Array.isArray(field) && (!rule.minLength || field.trim().length >= rule.minLength) &&
+        (!rule.enum || rule.enum.includes(field));
+    if (!valid) throw new Error('Invalid Timeline setting ' + key);
   }
 }
 
@@ -72,20 +55,20 @@ export function defaultConfigPath() {
 
 export function parseWorkspaceArgs(command, argv) {
   const setup = command === 'setup';
-  const options = { workspace: process.cwd(), configureOpenClaw: true, enableProactiveGreeting: false };
+  const options = { workspace: process.cwd(), configureOpenClaw: true };
   const flags = new Map([
     ['--workspace', 'workspace'], ['--openclaw-config', 'openClawConfigPath'],
-    ['--agent', 'agentId'], ['--automation-id', 'automationId'],
+    ['--agent', 'agentId'],
   ]);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') {
-      const extra = setup ? ' [--enable-proactive-greeting] [--no-configure-openclaw]' : '';
-      console.log('Usage: openclaw-timeline-' + command + ' [--workspace <dir>] [--openclaw-config <path>] [--agent <id>] [--automation-id <id>]' + extra);
+      const extra = setup ? ' [--no-configure-openclaw]' : '';
+      console.log('Usage: openclaw-timeline-' + command + ' [--workspace <dir>] [--openclaw-config <path>] [--agent <id>]' + extra);
       return null;
     }
-    if (setup && arg === '--enable-proactive-greeting') options.enableProactiveGreeting = true;
-    else if (setup && arg === '--no-configure-openclaw') options.configureOpenClaw = false;
+    if (arg === '--enable-proactive-greeting' || arg === '--automation-id') throw new Error('Active greetings were retired. Existing host tasks are unchanged.');
+    if (setup && arg === '--no-configure-openclaw') options.configureOpenClaw = false;
     else if (flags.has(arg)) {
       const value = argv[++i];
       if (!value?.trim() || value.startsWith('--')) throw new Error('Missing value for ' + arg);

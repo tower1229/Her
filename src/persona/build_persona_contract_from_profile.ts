@@ -32,13 +32,13 @@ export function buildPersonaContractFromProfile(parsed: ParsedPersonaProfile, wa
       home_country: meta?.home_country,
       home_timezone: meta?.home_timezone,
     },
-    soul: { ...soul, closeness_preference: soul?.closeness_preference ?? meta?.closeness_preference },
+    soul,
     memory: parsed.sections.stable_memory,
     rhythm,
     appearance: parsed.sections.appearance_tendencies,
     scene: parsed.sections.scene_anchors,
     constraints: parsed.sections.constraint_rules,
-  }, 'profile');
+  }, 'profile', warnings);
 
   const home = resolveHome(contract.identity);
   const environmentCity = asString(identity?.base_environment_city_id);

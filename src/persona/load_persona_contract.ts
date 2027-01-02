@@ -1,22 +1,19 @@
-import * as fs from 'fs';
+import { workspaceFile } from './workspace_text';
 import * as path from 'path';
 import { buildPersonaContractFromProfile } from './build_persona_contract_from_profile';
 import {
-  extractLegacyPersonaContract,
-  LegacyPersonaContractExtractor,
-  PersonaCacheRecord,
+  readImportedPersona, type PersonaCacheRecord,
 } from './extract_legacy_persona_contract';
 import { LoadedPersonaContract, emptyPersonaContract, hasPersonaConstraints } from './persona_contract';
-import { readLegacyCoreFiles } from './read_legacy_core_files';
-import { readPersonaProfile, PROFILE_RELATIVE_PATH } from './read_persona_profile';
+import { parsePersonaProfileMarkdown, PROFILE_RELATIVE_PATH } from './read_persona_profile';
 import { validatePersonaContract } from './persona_contract_validator';
 import { KeyedStoreV2Like } from '../storage/keyed_store_adapter';
 
 export interface LoadPersonaContractOptions {
-  extractLegacyPersonaContract?: LegacyPersonaContractExtractor;
+  source?: 'none' | 'profile' | 'legacy';
+  assertCurrent?: () => void;
   cachePartition?: string;
   cacheStore?: KeyedStoreV2Like<PersonaCacheRecord>;
-  maxAttempts?: number;
 }
 
 const profileMemo = new Map<string, { signature: string; loaded: LoadedPersonaContract }>();
@@ -41,18 +38,15 @@ function defaults(failure?: string): LoadedPersonaContract {
 
 function loadManagedProfile(workspaceDir: string): LoadedPersonaContract | undefined {
   const profilePath = path.join(workspaceDir, PROFILE_RELATIVE_PATH);
-  const stat = fs.statSync(profilePath, { throwIfNoEntry: false, bigint: true });
-  if (!stat) {
+  const file = workspaceFile(workspaceDir, PROFILE_RELATIVE_PATH);
+  if (!file) {
     profileMemo.delete(profilePath);
     return;
   }
-  if (!stat.isFile()) return defaults('Expected a regular managed persona profile.');
-
-  // Atomic profile replacement can preserve the size and modification time.
-  const signature = [stat.ino, stat.mtimeNs, stat.ctimeNs, stat.size].join(':');
+  const { signature } = file;
   const memo = profileMemo.get(profilePath);
   if (memo?.signature === signature) return memo.loaded;
-  const profile = readPersonaProfile(workspaceDir);
+  const profile = parsePersonaProfileMarkdown(file.read());
   if (!profile.found) return defaults('Managed persona profile is empty or unavailable.');
 
   const warnings = [...profile.parse_warnings];
@@ -71,6 +65,7 @@ function loadManagedProfile(workspaceDir: string): LoadedPersonaContract | undef
       validation_failures: failures,
     },
   };
+  if (profileMemo.size >= 32) profileMemo.delete(profileMemo.keys().next().value!);
   profileMemo.set(profilePath, { signature, loaded });
   return loaded;
 }
@@ -79,17 +74,27 @@ export async function loadTimelinePersonaContractFromWorkspace(
   workspaceDir: string,
   options: LoadPersonaContractOptions = {},
 ): Promise<LoadedPersonaContract> {
-  // A damaged managed profile must not authorize sending legacy files to a model.
-  try {
-    const managed = loadManagedProfile(workspaceDir);
-    if (managed) return managed;
-  } catch {
-    return defaults('Managed persona profile could not be read.');
+  options.assertCurrent?.();
+  const source = options.source ?? 'profile';
+  if (source === 'profile') {
+    try {
+      return loadManagedProfile(workspaceDir) ?? defaults();
+    } catch {
+      return defaults('Expected a regular, readable, unambiguous managed persona profile.');
+    }
   }
-  const legacy = readLegacyCoreFiles(workspaceDir);
-  if (!legacy.found.soul && !legacy.found.memory && !legacy.found.identity) return defaults();
-  return extractLegacyPersonaContract({
-    workspaceDir, legacy, extractor: options.extractLegacyPersonaContract,
-    cacheStore: options.cacheStore, cachePartition: options.cachePartition, maxAttempts: options.maxAttempts,
-  });
+  if (source !== 'legacy') return defaults();
+  const { cacheStore, cachePartition } = options;
+  if (cacheStore && cachePartition) {
+    try {
+      const snapshot = await readImportedPersona(cacheStore, cachePartition);
+      if (snapshot) return snapshot;
+    } catch {
+      // A corrupt or inaccessible snapshot has no implicit fallback.
+    }
+  }
+  const unavailable = defaults();
+  unavailable.trace.cache_status = 'miss';
+  unavailable.trace.validation_failures.push('No valid snapshot. Use /timeline import-legacy to refresh.');
+  return unavailable;
 }

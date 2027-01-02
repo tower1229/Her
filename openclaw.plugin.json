@@ -1,8 +1,8 @@
 {
   "id": "stella-timeline-plugin",
   "name": "Stella Timeline Plugin",
-  "version": "3.0.0",
-  "description": "OpenClaw >=2026.12.21 timeline runtime with openKeyedStoreV2 storage, before_prompt_build direct injection, agent_end async extraction, SceneProvider v1 read-only scene exposure, and Zhuang-Yan v2.0 after_tool_call evolution.",
+  "version": "5.0.0",
+  "description": "Private OpenClaw timeline for autonomous life events, continuity, and read-only observations.",
   "categories": [
     "memory"
   ],
@@ -10,10 +10,12 @@
     "skills/timeline-skill"
   ],
   "contracts": {
-    "conversationAccess": ["read"],
     "tools": [
       "timeline_resolve",
       "timeline_transition"
+    ],
+    "conversationAccess": [
+      "read"
     ]
   },
   "activation": {
@@ -21,120 +23,106 @@
   },
   "configSchema": {
     "type": "object",
+    "additionalProperties": false,
     "properties": {
-      "legacyEngagementRoot": {
-        "type": "string",
-        "pattern": "\\S",
-        "minLength": 1,
-        "description": "Workspace-relative v2 consent directory. Set by setup on upgrade. Missing or invalid state blocks proactive greetings until verified."
-      },
-      "enableTrace": {
-        "type": "boolean",
-        "default": true,
-        "description": "Whether Timeline writes trace records for runtime executions."
-      },
-      "traceLogPath": {
-        "type": "string",
-        "description": "Optional trace log file path."
+      "lifeAgents": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        },
+        "uniqueItems": true,
+        "description": "Retired. Accepted only during migration and ignored.",
+        "deprecated": true
       },
       "enablePromptTimelineContext": {
         "type": "boolean",
-        "default": true,
-        "description": "Whether to inject active timeline and recent 72h context via before_prompt_build."
+        "description": "Retired. Accepted only during migration and ignored.",
+        "deprecated": true
       },
-      "promptTimelineLookbackHours": {
-        "type": "integer",
-        "minimum": 1,
-        "default": 72,
-        "description": "Hours of recent timeline events injected into before_prompt_build."
+      "ownerDeviceId": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Opt in a known owner WebChat device to private prompt context when no memory audience is supplied."
       },
-      "promptTimelineMacroThresholdMinutes": {
-        "type": "integer",
-        "minimum": 1,
-        "default": 120,
-        "description": "Duration threshold above which an active event is treated as a macro background event."
+      "personaSource": {
+        "type": "string",
+        "enum": [
+          "none",
+          "profile",
+          "legacy"
+        ],
+        "default": "profile",
+        "description": "Use a public PROFILE, no profile, or the last explicitly imported legacy snapshot."
       },
-      "enableAsyncExtraction": {
+      "allowPersonaInPrompt": {
         "type": "boolean",
-        "default": true,
-        "description": "Whether agent_end asynchronously extracts newly stated lived events via api.runtime.llm.complete."
+        "description": "Retired. Accepted only during migration and ignored.",
+        "deprecated": true
       },
-      "llmTimeoutMs": {
-        "type": "integer",
-        "minimum": 1,
-        "default": 45000,
-        "description": "Timeout for internal api.runtime.llm.complete calls, in milliseconds."
+      "allowLegacyImport": {
+        "type": "boolean",
+        "description": "Retired. Accepted only during migration and ignored.",
+        "deprecated": true
+      },
+      "legacyEngagementRoot": {
+        "type": "string",
+        "deprecated": true,
+        "description": "Retired v3 setting. Ignored. Remove on upgrade."
       },
       "proactiveGreeting": {
         "type": "object",
-        "description": "Configuration for proactive greeting v3 (OpenClaw Automations / heartbeat_prompt_contribution, no HEARTBEAT.md).",
-        "properties": {
-          "enabled": {
-            "type": "boolean",
-            "default": false,
-            "description": "Enable proactive greeting."
-          },
-          "agentId": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
-            "description": "Agent allowed to contribute greetings. Required when multiple agents are configured."
-          },
-          "idleThresholdHours": {
-            "type": "integer",
-            "minimum": 1,
-            "default": 7,
-            "description": "Base idle time in hours before the contact-distance multiplier, with a four-hour floor."
-          },
-          "minHoursBetweenCheckins": {
-            "type": "integer",
-            "minimum": 1,
-            "default": 24,
-            "description": "Base interval in hours between successful proactive greetings, scaled once by contact distance."
-          },
-          "unansweredPenaltyThreshold": {
-            "type": "integer",
-            "minimum": 1,
-            "default": 2,
-            "description": "How many unanswered proactive greetings trigger the elevated idle threshold."
-          },
-          "unansweredPenaltyIdleHours": {
-            "type": "integer",
-            "minimum": 1,
-            "default": 72,
-            "description": "Idle threshold after the unanswered penalty activates."
-          },
-          "pendingSendTimeoutMinutes": {
-            "type": "integer",
-            "minimum": 1,
-            "default": 20,
-            "description": "How long a pending proactive send may remain open before it is cleared as stale."
-          },
-          "singleUserGuard": {
-            "type": "boolean",
-            "default": true,
-            "description": "Compatibility setting. Conflicting contacts always block private greeting checks, even when this is false."
-          },
-          "activeHoursStart": {
-            "type": "string",
-            "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
-            "default": "09:00",
-            "description": "Local daytime window start (HH:MM)."
-          },
-          "activeHoursEnd": {
-            "type": "string",
-            "pattern": "^(?:(?:[01][0-9]|2[0-3]):[0-5][0-9]|24:00)$",
-            "default": "21:30",
-            "description": "Local daytime window end (HH:MM)."
-          },
-          "userTimezone": {
-            "type": "string",
-            "minLength": 1,
-            "description": "Recipient IANA timezone for active hours and local-day contact pauses. Takes precedence over agents.defaults.userTimezone."
-          }
-        },
-        "additionalProperties": false
+        "deprecated": true,
+        "description": "Retired v3 setting. Ignored. Remove on upgrade."
+      },
+      "enableAsyncExtraction": {
+        "type": "boolean",
+        "deprecated": true,
+        "description": "Retired v3 setting. Ignored. Remove on upgrade."
+      },
+      "enableTrace": {
+        "type": "boolean",
+        "deprecated": true,
+        "description": "Retired v3 setting. Ignored. Remove on upgrade."
+      },
+      "traceLogPath": {
+        "type": "string",
+        "deprecated": true,
+        "description": "Retired v3 setting. Ignored. Remove on upgrade."
+      },
+      "promptTimelineLookbackHours": {
+        "type": "integer",
+        "deprecated": true,
+        "description": "Retired v3 setting. Ignored. Remove on upgrade."
+      },
+      "promptTimelineMacroThresholdMinutes": {
+        "type": "integer",
+        "deprecated": true,
+        "description": "Retired v3 setting. Ignored. Remove on upgrade."
+      },
+      "llmTimeoutMs": {
+        "type": "integer",
+        "deprecated": true,
+        "description": "Retired v3 setting. Ignored. Remove on upgrade."
       }
+    }
+  },
+  "toolMetadata": {
+    "timeline_resolve": {
+      "profiles": [
+        "coding",
+        "full"
+      ],
+      "sideEffecting": true,
+      "replaySafe": false
     },
-    "additionalProperties": false
+    "timeline_transition": {
+      "profiles": [
+        "coding",
+        "full"
+      ],
+      "sideEffecting": true,
+      "replaySafe": false
+    }
   }
 }

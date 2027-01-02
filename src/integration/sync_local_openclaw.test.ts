@@ -33,8 +33,7 @@ describe('local sync uses the packed allowlist and preserves operator files', ()
     fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
     for (const name of [
       marker, script, 'scripts/local-sync-files.mjs', 'scripts/plugin-package.mjs', 'scripts/workspace-config.mjs',
-      'scripts/setup-openclaw-workspace.mjs', 'scripts/proactive-automation.mjs', 'scripts/legacy-engagement.cjs',
-      'scripts/proactive-target.cjs',
+      'scripts/setup-openclaw-workspace.mjs',
     ]) fs.copyFileSync(path.join(project, name), path.join(repo, name));
     const { version } = JSON.parse(fs.readFileSync(path.join(repo, marker), 'utf8'));
     write(path.join(repo, 'package.json'), JSON.stringify({ name: pluginId, version, files: ['dist', marker, 'skills'] }));
@@ -94,7 +93,7 @@ describe('local sync uses the packed allowlist and preserves operator files', ()
     expect(fs.readFileSync(skill, 'utf8')).toContain('Updated');
     const updated = JSON.parse(fs.readFileSync(config, 'utf8'));
     expect(updated.unrelated).toBe(true);
-    expect(updated.plugins.entries[pluginId].config.proactiveGreeting.enabled).toBe(false);
+    expect(updated.plugins.entries[pluginId].config.proactiveGreeting).toBeUndefined();
     write(path.join(repo, entry), 'latest');
     const again = invoke('--no-backup');
     expect(JSON.parse(again.stdout)).toMatchObject({ changedFiles: 1, backups: [] });

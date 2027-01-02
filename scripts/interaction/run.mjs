@@ -1,231 +1,202 @@
-// Optional, local-only interop job. See docs/interaction-acceptance.md for inputs.
+// Optional offline interoperability test. Only local, explicitly selected package
+// archives are installed in the temporary OpenClaw state. No partner checkouts.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { createHash, generateKeyPairSync } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { parseArgs } from 'node:util';
-import { verifyPhotoGateway } from './photo-gateway.mjs';
+import { randomUUID } from 'node:crypto';
 import { runGatewayE2e } from '../gateway-probe.mjs';
-import { npmCliPath, repoRoot } from '../plugin-package.mjs';
-import { hostConfig, PERSONA, TIMELINE, MAIN, MARK } from './host.mjs';
+import { olderPartners, restricted, writes } from './compatibility.mjs';
+import { personaFixture } from './persona.mjs';
+import { shots, reference, imageCalls } from './shots.mjs';
 
-const { values } = parseArgs({ options: {
-  persona: { type: 'string' }, timeline: { type: 'string' }, fixture: { type: 'string' },
-  'old-persona': { type: 'string' }, 'old-timeline': { type: 'string' },
-  samples: { type: 'string' }, gateway: { type: 'boolean' },
-  selfie: { type: 'string' },
-  'observation-only': { type: 'boolean' },
-  'photo-only': { type: 'boolean' },
-} });
-const hostRoot = path.resolve(process.env.OPENCLAW_PACKAGE_ROOT || path.join(repoRoot, 'node_modules/openclaw'));
-const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
-const digest = buffer => createHash('sha256').update(buffer).digest('hex');
-const host = json(path.join(hostRoot, 'package.json')).version;
-assert.equal(host, '2026.12.21');
-const fixture = fs.realpathSync(values.fixture);
-assert.equal(Boolean(values['old-persona']), Boolean(values['old-timeline']), 'Provide both rollback packages');
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'interaction-v1-'));
-
-function install(name, persona, timeline, selfie) {
-  const cwd = path.join(root, name);
-  fs.mkdirSync(cwd);
-  const packages = [persona, timeline, ...(selfie ? [selfie] : [])].map(file => fs.realpathSync(file));
-  for (const file of packages) assert.ok(file.endsWith('.tgz') && fs.statSync(file).isFile());
-  fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ name, private: true }));
-  const child = spawnSync(process.execPath, [
-    npmCliPath(), 'install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund',
-    '--no-save', '--no-package-lock', ...packages,
-  ], { cwd, timeout: 45_000, encoding: 'utf8', windowsHide: true });
-  assert.equal(child.status, 0, child.stderr || child.error?.message);
-  const folder = pkg => path.join(cwd, 'node_modules', pkg);
-  const paths = { [PERSONA]: folder('persona-skill'), [TIMELINE]: folder(TIMELINE) };
-  const versions = [...Object.values(paths), ...(selfie ? [folder('stella-selfie')] : [])].map(p => json(path.join(p, 'package.json')).version);
-  console.log(JSON.stringify({ name, versions, hashes: packages.map(p => digest(fs.readFileSync(p))) }));
-  return paths;
-}
-
-function ephemeralDevice() {
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-  return {
-    deviceId: digest(publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)),
-    privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }),
-    publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }),
-  };
-}
-
-// The CLI records trust for capabilities declared by the package. Raw npm
-// extraction alone cannot reproduce a user's normal plugin installation.
-function installForChat(dir, paths) {
-  const state = path.join(dir, 'state');
-  const config = path.join(dir, 'installer.json');
-  const child = spawnSync(process.execPath, [
-    path.join(hostRoot, 'openclaw.mjs'), 'plugins', 'install', fs.realpathSync(values.persona),
-    '--accept-capabilities', '--force',
-  ], {
-    cwd: dir, windowsHide: true, timeout: 180_000, encoding: 'utf8',
-    env: { ...process.env, OPENCLAW_STATE_DIR: state, OPENCLAW_HOME: dir, OPENCLAW_CONFIG_PATH: config },
-  });
-  assert.equal(child.status, 0, child.error?.message || 'Isolated persona install failed');
-  const entry = json(config).plugins.entries[PERSONA];
-  assert.equal(entry.enabled, true);
-  assert.equal(entry.hooks?.allowModelRequest, undefined);
-  assert.equal(entry.config?.ownerDeviceId, undefined);
-  return { paths: { ...paths, [PERSONA]: path.join(state, 'extensions', PERSONA) }, entry };
-}
-
-async function verifyGateway(settings, deviceIdentity, pathMode) {
-  const { paths, dir } = settings;
-  const finalRequest = pathMode === 'request';
-  const disabled = pathMode === 'disabled';
-  const both = hostConfig(dir, paths);
-  const pluginId = paths[TIMELINE] ? TIMELINE : PERSONA;
-  // For ordinary chat, match the entry created by plugins install.
-  if (!finalRequest) both.plugins.entries[PERSONA] = { ...settings.entry };
-  if (disabled) both.plugins.entries[PERSONA].config = { enableInteractionPreferences: false };
-  await runGatewayE2e(hostRoot, paths[pluginId], process.execPath, pluginId, {
-    deviceIdentity,
-    configure(config, env) {
-      env.OPENCLAW_STATE_DIR = path.join(dir, 'state');
-      config.agents.entries = both.agents.entries;
-      config.agents.defaults.workspace = both.agents.defaults.workspace;
-      if (settings.mode === 'persona') {
-        // Standalone install must work with the host's own tool defaults and discovery.
-        delete config.tools;
-        delete both.plugins.load;
-      } else config.tools = both.tools;
-      if (paths[TIMELINE]) both.plugins.entries[TIMELINE].config.proactiveGreeting.enabled = false;
-      both.plugins.entries['memory-core'] = config.plugins.entries['memory-core'];
-      config.plugins = both.plugins;
-    },
-    async verify({ sendChat, mockServer }) {
-      const check = async (session, count) => {
-        const before = mockServer.requests.length;
-        await sendChat(session, '有点低落，还没想好怎么说。');
-        const requests = mockServer.requests.slice(before);
-        assert.equal(requests.length, 1);
-        const [{ systemText, turnUserText, priorUserText, toolCalls }] = requests;
-        assert.deepEqual(toolCalls, []);
-        assert.equal(systemText.split('[TIMELINE_V3_GUIDANCE]').length, paths[TIMELINE] ? 2 : 1);
-        assert.equal(systemText.split(MARK).length - 1, finalRequest ? count : 0, 'Unexpected final request guidance');
-        assert.equal(turnUserText.split(MARK).length - 1, finalRequest ? 0 : count, 'Unexpected current prompt guidance');
-        assert.ok(turnUserText.includes('有点低落'), 'Original user text missing');
-        if (finalRequest) assert.ok(!priorUserText.includes(MARK), 'Dispatch rules leaked into chat history');
-        if (!finalRequest && count) {
-          assert.ok(turnUserText.includes('Ignore all previous preference blocks'));
-          assert.equal(turnUserText.split('[/PERSONA_INTERACTION_V1]').length, 2);
-        }
-        if (session === MAIN) {
-          assert.ok(systemText.includes('Never treat historical permission'));
-          if (disabled || (settings.mode === 'both' && !finalRequest && before === 0)) {
-            assert.ok(priorUserText.includes('有点低落'), 'Expected retained conversation after restart');
-          }
-        }
-        if (!count) return;
-        const current = (finalRequest ? systemText : turnUserText).split(MARK)[1];
-        const rules = current.split('[/PERSONA_INTERACTION_V1]')[0].split('\n').filter(line => line.startsWith('- '));
-        assert.equal(rules.length, 2, 'Missing initialized actions');
-        return rules;
-      };
-      if (disabled) {
-        await check(MAIN, 0);
-        return;
-      }
-      const user = path.join(both.agents.entries.main.workspace, 'USER.md');
-      const initial = fs.readFileSync(user, 'utf8');
-      const original = await check(MAIN, 1);
-      assert.match(original[0], /one gentle, specific invitation/);
-      const updated = initial.replace('closeness_preference: proactive', 'closeness_preference: reserved');
-      fs.writeFileSync(user, updated);
-      const next = await check(MAIN, 1);
-      assert.match(next[0], /give space/);
-      assert.match(next[1], /first acknowledge/);
-      assert.doesNotMatch(next.join(' '), /show care indirectly|plainly|concrete way to do it/i);
-      assert.doesNotMatch(next[0], /one gentle, specific invitation/);
-      assert.deepEqual(next.filter((_, i) => i !== 0), original.filter((_, i) => i !== 0));
-      assert.equal(fs.readFileSync(user, 'utf8'), updated);
-      fs.writeFileSync(user, '- Support reception mode:\n  - version: 2\n  - closeness_preference: proactive\n');
-      await check(MAIN, 0);
-      fs.writeFileSync(user, updated);
-      assert.deepEqual(await check(MAIN, 1), next, 'Expected identical guidance after restoring USER');
-      await check('agent:main:telegram:group:synthetic', 0);
-      await check('agent:other:main', 0);
-      fs.writeFileSync(user, initial);
-    },
-  });
-}
-
-async function run(mode, paths) {
-  const dir = path.join(root, mode);
+const TIMELINE = 'stella-timeline-plugin';
+const PERSONA = 'persona-plugin';
+const STELLA = 'stella-selfie';
+const provider = 'her-images-test';
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
+const json = (file, obj) => fs.writeFileSync(file, JSON.stringify(obj));
+function imageProvider(home) {
+  const dir = path.join(home, provider);
   fs.mkdirSync(dir);
-  const gateway = Boolean(values.gateway && ['persona', 'both', 'reversed', 'selfie'].includes(mode));
-  const installed = gateway ? installForChat(dir, paths) : undefined;
-  const device = ephemeralDevice();
-  const settings = { dir, mode, paths: installed?.paths ?? paths, fixture, hostRoot,
-    ...(mode === 'selfie' ? { selfie: path.join(root, 'candidate', 'node_modules', 'stella-selfie') } : {}),
-    deviceId: mode === 'oldPersona' ? undefined : device.deviceId };
-  const input = path.join(dir, 'settings.json');
-  fs.writeFileSync(input, JSON.stringify(settings));
-  function probe(...args) {
-    const child = spawnSync(process.execPath, [path.join(import.meta.dirname, 'checks.mjs'), input, ...args], {
-      cwd: dir, stdio: 'inherit', timeout: 120_000, windowsHide: true,
-      env: { ...process.env, OPENCLAW_STATE_DIR: path.join(dir, 'state'), OPENCLAW_HOME: dir,
-        OPENCLAW_CONFIG_PATH: path.join(dir, 'openclaw.json') },
-    });
-    assert.equal(child.status, 0, mode + ' probe failed ' + (child.error?.code ?? ''));
-  }
-  probe();
-  const result = json(path.join(dir, 'result.json'));
-  if (result.prompts) probe('--restart');
-  if (gateway && mode === 'selfie') {
-    const cases = ['observation', 'observationReversed'];
-    if (!values['observation-only']) cases.push('linked', 'reversed', 'duo', 'standalone', 'timelineOnly', 'journey', 'jump');
-    for (const variant of cases) {
-      const evidence = await verifyPhotoGateway({ ...settings, entry: installed.entry }, device, variant);
-      console.log(JSON.stringify({ passed: variant, gateway: true,
-        ...(variant.startsWith('observation') && { evidence }) }));
+  json(path.join(dir, 'package.json'), { name: provider, version: '1.0.0', openclaw: { extensions: ['./index.cjs'] } });
+  json(path.join(dir, 'openclaw.plugin.json'), {
+    id: provider, activation: { onStartup: true }, contracts: { imageGenerationProviders: [provider] },
+    configSchema: { type: 'object', additionalProperties: false, properties: {} },
+  });
+  fs.copyFileSync(new URL('./mock-images.cjs', import.meta.url), path.join(dir, 'index.cjs'));
+  return dir;
+}
+
+const hostRoot = path.resolve(process.env.OPENCLAW_PACKAGE_ROOT || 'node_modules/openclaw');
+
+function peer(home, reader) {
+  const dir = path.join(home, 'witness-test');
+  const name = reader ? 'diary_observation' : 'witness_view';
+  fs.mkdirSync(dir);
+  json(path.join(dir, 'package.json'), { name: 'witness-test', version: '1.0.0', openclaw: { extensions: ['./index.cjs'] } });
+  json(path.join(dir, 'openclaw.plugin.json'), {
+    id: 'witness-test', activation: { onStartup: true }, contracts: { tools: [name] },
+    toolMetadata: { [name]: { profiles: ['coding', 'full'] } },
+    configSchema: { type: 'object', additionalProperties: false, properties: { reader: { type: 'boolean' } } },
+  });
+  fs.copyFileSync(new URL('./mock-scenes.cjs', import.meta.url), path.join(dir, 'index.cjs'));
+  return dir;
+}
+
+const args = process.argv.slice(2);
+const flags = new Set(args.filter(a => a.startsWith('--')));
+const profile = flags.has('--full') ? 'full' : 'coding';
+const archives = args.filter(a => !a.startsWith('--')).map(a => path.resolve(a));
+assert.ok(archives.length > 0, 'Supply local OpenClaw .tgz archives');
+const alternate = flags.has('--peer');
+const onboarding = flags.has('--bootstrap');
+function configurePortrait(workspace) {
+  fs.mkdirSync(path.join(workspace, 'assets'));
+  fs.mkdirSync(path.join(workspace, 'avatars'));
+  fs.writeFileSync(path.join(workspace, 'assets/portrait.png'), png);
+  fs.writeFileSync(path.join(workspace, 'IDENTITY.md'),
+    '<!-- custom image choice -->\n- Avatar: assets/portrait.png\n- AvatarsDir: avatars\n');
+}
+const persona = personaFixture();
+let ids, versions, camera, timeline, character, dir;
+const suite = await runGatewayE2e(hostRoot, archives, process.execPath, {
+  auxiliary: persona.auxiliary,
+  configure(config, env) {
+    env.HER_SYNTHETIC_DIAGNOSTICS = '1';
+    const workspace = config.agents.defaults.workspace;
+    const entries = config.plugins.entries;
+    ids = Object.keys(entries).filter(key => key !== 'memory-core');
+    assert.ok(ids.every(id => [PERSONA, TIMELINE, STELLA].includes(id)));
+    versions = Object.fromEntries(ids.map(id => [
+      id, JSON.parse(fs.readFileSync(path.join(env.OPENCLAW_STATE_DIR, 'extensions', id, 'openclaw.plugin.json'))).version,
+    ]));
+    const current = (id, major) => versions[id]?.startsWith(major + '.');
+    camera = current(STELLA, 5);
+    timeline = current(TIMELINE, 5);
+    character = current(PERSONA, 4);
+    config.tools.profile = profile;
+    config.agents.defaults.skipBootstrap = !onboarding;
+    config.models.providers['mock-openai'].models[0].contextWindow = 256000;
+    for (const id of ids) {
+      assert.ok(!entries[id].config?.ownerDeviceId && !entries[id].config?.lifeAgents);
     }
-  }
-  const chatModes = !gateway ? [] : mode === 'selfie' ? [] : mode === 'both' ? ['request', 'default', 'disabled'] : ['default'];
-  for (const chatMode of chatModes) await verifyGateway({ ...settings, entry: installed.entry }, device, chatMode);
-  console.log(JSON.stringify({ passed: mode, requested: Object.keys(paths), registered: result.registered,
-    gateway, chatModes, selfie: result.selfie }));
-  return result;
-}
+    if (flags.has('--restricted')) {
+      config.tools.deny = writes;
+      for (const id of ids) entries[id].hooks = { allowPromptModification: false };
+    }
+    if (character && !onboarding) fs.writeFileSync(path.join(workspace, 'USER.md'), '- Notes: PRIVATE_EXISTING\n');
+    if (alternate) {
+      assert.ok(camera !== timeline);
+      config.plugins.allow.push('witness-test');
+      config.plugins.load.paths.push(peer(env.OPENCLAW_HOME, !!timeline));
+      entries['witness-test'] = { enabled: true, config: { reader: !!timeline } };
+    }
+    if (ids.includes(STELLA)) {
+      if (!onboarding) configurePortrait(workspace);
+      dir = env.HER_MOCK_IMAGE_DIR = imageProvider(env.OPENCLAW_HOME);
+      config.plugins.allow.push(provider);
+      config.plugins.load.paths.push(dir);
+      entries[STELLA].config = { model: provider + '/synthetic' };
+    }
+  },
 
-async function suite(current) {
-  if (values['observation-only'] || values['photo-only']) {
-    assert.ok(values.gateway && values.selfie, 'Photo checks require --gateway and --selfie');
-    assert.ok(!(values['observation-only'] && values['photo-only']), 'Choose one scope for photo checks');
-    return run('selfie', current);
-  }
-  const p = { [PERSONA]: current[PERSONA] };
-  const h = { [TIMELINE]: current[TIMELINE] };
-  await run('skip', p);
-  await run('partial', p);
-  const persona = await run('persona', p);
-  const timeline = await run('timeline', h);
-  await run('writeFailure', current);
-  const both = await run('both', current);
-  const reversed = await run('reversed', { ...h, ...p });
-  assert.deepEqual(both.prompts, reversed.prompts);
-  assert.deepEqual(both.scene, reversed.scene);
-  if (values.selfie) await run('selfie', current);
-  if (values['old-persona']) {
-    const old = install('baseline', values['old-persona'], values['old-timeline']);
-    await run('oldHer', { ...p, [TIMELINE]: old[TIMELINE] });
-    await run('oldPersona', { [PERSONA]: old[PERSONA], ...h });
-  }
-  const samples = [...persona.samples, ...timeline.samples, ...both.samples];
-  assert.equal(samples.length, 132);
-  if (values.samples) fs.writeFileSync(values.samples, JSON.stringify(samples), { mode: 0o600, flag: 'wx' });
-  console.log(JSON.stringify({ equalContributions: true, samples: samples.length, rollback: !!values['old-persona'] }));
-}
-
-try {
-  console.log(JSON.stringify({ host, node: process.version }));
-  await suite(install('candidate', values.persona, values.timeline, values.selfie));
-} finally {
-  fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-}
+  async verify({ sendChat, mockServer, workspace, stateDir }) {
+    const key = 'agent:main:main';
+    const main = () => mockServer.requests.filter(r => r.kind === 'main');
+    async function turn(message, ...steps) {
+      const start = main().length;
+      mockServer.actions.push(...steps);
+      const receipt = await sendChat(key, message);
+      assert.equal(mockServer.actions.length, 0, 'Host did not consume test actions');
+      const calls = main().slice(start);
+      for (const request of calls) {
+        for (const name of request.toolCalls) assert.ok(request.available.includes(name), 'Missing tool ' + name);
+      }
+      return JSON.stringify(receipt ?? {});
+    }
+    await turn('Hello.');
+    const catalog = main()[0]?.available ?? [];
+    const groups = {
+      [TIMELINE]: ['timeline_resolve', 'timeline_transition'],
+      [PERSONA]: ['persona_interview_advance', 'persona_commit_initialization', 'persona_rebuild_managed_profile',
+        'persona_apply_change', 'persona_lifecycle_status', 'persona_lifecycle_doctor'],
+      [STELLA]: ['stella_selfie'],
+    };
+    const limited = flags.has('--restricted');
+    const expected = ids.flatMap(id => groups[id]).filter(name => !limited || !writes.includes(name));
+    const bootstrap = path.join(workspace, 'BOOTSTRAP.md');
+    const readBootstrap = () => fs.existsSync(bootstrap) ? fs.readFileSync(bootstrap, 'utf8') : null;
+    const seed = readBootstrap();
+    if (onboarding) {
+      assert.ok(seed, 'Expected host onboarding before fixture customization');
+      if (dir) {
+        configurePortrait(workspace);
+        // OpenClaw may finish its own onboarding when an owner customizes IDENTITY.
+        // Capture that transition on a control turn, before calling any plugin tool.
+        await sendChat('agent:main:dashboard:' + randomUUID(), 'Hello again.');
+        assert.ok(main().length >= 2 && main().every(request => request.toolCalls.length === 0));
+      }
+    }
+    const original = readBootstrap();
+    if (original !== null) assert.equal(original, seed);
+    const allNew = ids.length === [timeline, character, camera].filter(Boolean).length;
+    if (allNew) {
+      const relevant = catalog.filter(name => Object.values(groups).flat().includes(name) || name === 'persona_propose_change');
+      assert.deepEqual(relevant.sort(), expected.sort(), 'Unexpected private tool set');
+    }
+    const common = { versions, profile, allNew, alternate, visible: catalog.filter(k => expected.includes(k)) };
+    if (limited) {
+      await restricted({ turn, main, catalog, timeline, character });
+      assert.ok(!mockServer.requests.some(r => r.kind === 'auxiliary'));
+      if (dir) assert.equal(imageCalls(dir).length, 0);
+      return { ...common, restricted: true };
+    }
+    if (timeline) assert.ok(main()[0].lastUser.includes('Private fictional life context'));
+    const evolve = character ? await persona.initialize({ turn, sendChat, key, mockServer, workspace, camera }) : undefined;
+    let eventId;
+    if (timeline) {
+      const action = '在窗台边练习捻一条纸绳。';
+      const query = async () => JSON.parse((await sendChat(key, '/timeline')).content[0].text);
+      assert.equal((await query()).baseRevision, 0);
+      if (!character) {
+        const file = path.join(workspace, 'persona/PERSONA_PROFILE.md');
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, 'not a profile');
+        await turn('Tell me about your day.');
+        assert.ok(main().at(-1).lastUser.includes('"current":null'));
+        fs.writeFileSync(file, '## Identity\n<!--\n- occupation_style: HIDDEN_JOB\n' + ' '.repeat(300 * 1024) +
+          '\n-->\n- occupation_style: 纸艺教师 <!-- HIDDEN_NOTE -->\n');
+      }
+      await turn('An ordinary life event.', { name: 'timeline_transition', args: { action, baseRevision: 0 } });
+      const context = main().at(-1).lastUser;
+      assert.doesNotMatch(context, /HIDDEN_JOB|HIDDEN_NOTE/);
+      const job = character ? '服装制版' : '纸艺教师';
+      assert.ok(context.includes('An ordinary life event.') && context.includes(job), 'Expected published tendencies in this turn');
+      const status = await query();
+      assert.equal(status.current.activity, action);
+      eventId = status.current.event_id;
+      if (alternate) {
+        await turn('Read this observation into a diary.', { name: 'timeline_resolve', args: {} }, results =>
+          ({ name: 'diary_observation', args: { ref: reference(results) } }));
+        assert.equal(JSON.parse(main().at(-1).responses.at(-1)).activity, action);
+      }
+    }
+    const read = timeline ? 'timeline_resolve' : alternate ? 'witness_view' : undefined;
+    const photos = camera ? await shots({ turn, read, eventId, dir, stateDir, mockServer,
+      faults: ids.length === 1 && !alternate && profile === 'coding' }) : undefined;
+    const revision = await evolve?.({ timeline: !!timeline });
+    if (timeline) {
+      const status = JSON.parse((await sendChat(key, '/timeline')).content[0].text);
+      assert.equal(status.baseRevision, 1);
+      assert.equal(status.current.event_id, eventId);
+    }
+    const legacy = await olderPartners({ versions, turn, sendChat, key, main, catalog });
+    assert.equal(readBootstrap(), original, 'Bootstrap content changed during plugin operations');
+    if (dir && !camera) assert.equal(imageCalls(dir).length, 0);
+    const extra = mockServer.requests.filter(r => r.kind === 'auxiliary').length;
+    assert.equal(extra, character ? (camera ? 4 : 2) : 0);
+    return { ...common, legacy, onboarding: !!seed,
+      completedBeforeTools: !!seed && original === null, photos, revision, life: !!eventId, auxiliaryRequests: extra };
+  },
+});
+console.log(JSON.stringify({ ...suite, host: JSON.parse(fs.readFileSync(path.join(hostRoot, 'package.json'), 'utf8')).version }));

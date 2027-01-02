@@ -31,9 +31,9 @@ Keep notes, unknown text and other sections out of added prompts, persistence, l
 
 ## Reference behavior
 
-Zhuang-Yan uses the five options for relationship memory and eligible private chat. Her provides timeline facts in chat. For an authorized greeting Her reads expression, closeness and intensity. Only closeness modifies timing. The table assumes the old profile contains `proactive`.
+Zhuang-Yan uses the five options for relationship memory and eligible private chat. Her provides timeline facts in chat and does not read this preference block or send greetings. The third column documents the optional contact behavior of older readers with a `proactive` legacy profile.
 
-| Current source | Zhuang-Yan chat | Her greeting |
+| Current source | Zhuang-Yan chat | Legacy contact reader |
 | --- | --- | --- |
 | Only `closeness_preference: reserved` | Give space | Use `reserved` |
 | Only `pacing: slow` | Listen first | Use `respectful` |
@@ -42,6 +42,6 @@ Zhuang-Yan uses the five options for relationship memory and eligible private ch
 | File or block absent | No new preference guidance | May use the legacy `proactive` value |
 | Untrusted scope, unsafe file or read error | Skip guidance | Skip this check |
 
-Only absence permits Her to consult `closeness_preference` under `## Soul` in `persona/PERSONA_PROFILE.md`. A present block always takes precedence, including a partial or invalid one. An old reader using PROFILE alone can retain its previous value after a direct USER edit.
+Only absence permits a legacy reader to consult `closeness_preference` under `## Soul` in `persona/PERSONA_PROFILE.md`. A present block always takes precedence, including a partial or invalid one. An old reader using PROFILE alone can retain its previous value after a direct USER edit.
 
 Neither source grants contact permission. Local thresholds, tools, state, scheduling and delivery guards belong to each product. Preference edits do not change the character's biography or enter the six evolution domains.
